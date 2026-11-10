@@ -612,7 +612,7 @@ export class Bridge {
     // paneId is a placeholder until wake.rebind binds the launched terminal;
     // it must stay unique and durable so a restart never rejects the state.
     await this.store.bind({ chatId: event.chatId, topicId, paneId: `pending:${topicId}`, identity: null,
-      ...root.session, cliCommand: row.launch, freshLaunch: true, dormant: true,
+      ...root.session, cliCommand: row.launch, freshLaunch: true, modelFreshTopic: true, dormant: true,
       ...(member ? { member: member.key, memberName: name } : {}),
       instructionsFile: (member ? member.instructionsFile : group?.instructionsFile) ?? null,
       // A bare nickname opens the topic with nothing queued: the CLI starts
@@ -659,21 +659,30 @@ export class Bridge {
     const key = modelKey(chatId, { member });
     await this.store.transaction(data => { (data.groupEngines ??= {})[key] = cli; });
   }
-  // Group memory of the model a CLI actually ran. The model is read from the
-  // transcript (not the screen) when a turn completes; a /model choice in the
-  // terminal is therefore reused by the next topic and by every resume.
+  // A topic owns its model; group memory is only a seed for a new topic.
+  // Older pending topics have freshLaunch and no identity, but no marker yet.
   modelFor(binding) {
     const key = modelKey(binding?.chatId, binding), cli = binding?.cli;
     if (!key || !cli) return null;
-    return cleanModel(this.store.data.groupModels?.[key]?.[cli]);
+    const own = (binding.modelCli == null || binding.modelCli === cli) ? cleanModel(binding.model) : null;
+    if (own) return own;
+    const fresh = binding.freshLaunch && !binding.sessionId && (binding.modelFreshTopic === true ||
+      (binding.modelFreshTopic === undefined && !binding.identity && !binding.sessionReplay));
+    const group = fresh ? cleanModel(this.store.data.groupModels?.[key]?.[cli]) : null;
+    return group ?? cleanModel(this.registry.get(binding.chatId)?.defaultModels?.[cli]);
   }
   async rememberModel(binding, observed) {
-    const current = this.store.binding(binding.chatId, binding.topicId) ?? binding;
+    const current = this.store.binding(binding.chatId, binding.topicId);
+    if (!this.sameGeneration(binding, current) || (binding.cli && binding.cli !== current.cli)) return;
     const key = modelKey(current.chatId, current), cli = current.cli, value = cleanModel(observed);
     if (!key || !cli || !value) return;
-    // An unchanged value needs no write; the model is re-observed every turn.
-    if (sameModel(this.store.data.groupModels?.[key]?.[cli], value)) return;
-    await this.store.transaction(data => { ((data.groupModels ??= {})[key] ??= {})[cli] = value; });
+    if (current.modelCli === cli && sameModel(current.model, value) && sameModel(this.store.data.groupModels?.[key]?.[cli], value)) return;
+    await this.store.transaction(data => {
+      const target = data.bindings.find(item => item.chatId === binding.chatId && item.topicId === binding.topicId);
+      if (!this.sameGeneration(binding, target) || target.cli !== cli) return;
+      target.model = value; target.modelCli = cli;
+      ((data.groupModels ??= {})[key] ??= {})[cli] = value;
+    });
   }
   // /engine: without a name, show one action card (current topic CLI, group
   // default, one button per CLI row). With a name, switch the group default
@@ -759,7 +768,8 @@ export class Bridge {
     // Retarget the topic: the old session stays on disk and stays resumable
     // via /t; the wake path performs a fresh launch of the new CLI here.
     if (!await this.updateGeneration(binding, { cli: row.cli, sessionId: null, sessionSource: null, sessionVerified: false,
-      sessionHandoff: null, cliCommand: row.launch, freshLaunch: true, dormant: true, wakePending: false,
+      sessionHandoff: null, model: null, modelCli: null, modelFreshTopic: false, cliCommand: row.launch, cliCommandSentAt: null,
+      freshLaunch: true, dormant: true, wakePending: false,
       wakeTarget: null, wakeAttempt: null, wakeCardId: null, unknownSessionNotified: false, needs_check: false,
       pendingCard: null, pendingMenuCard: null, outputBatch: null, recoveryPending: null })) {
       throw Object.assign(new Error('Binding changed'), { code: 'binding_changed' });
@@ -1109,7 +1119,8 @@ export class Bridge {
     if (expectedTerminalId && identity.terminalId !== expectedTerminalId) throw new Error('终端已变化，请重新 /t ls');
     if (existing) {
       await this.store.update(existing.chatId, existing.topicId, { identity, generation: randomUUID(), frozen: false, dormant: false,
-        cli: null, cwd: null, sessionId: null, sessionTitle: null, wakeTarget: null, wakePending: false, wakeAttempt: null, queuedInputs: [],
+        cli: null, cwd: null, sessionId: null, sessionTitle: null, model: null, modelCli: null, modelFreshTopic: false,
+        cliCommand: null, cliCommandSentAt: null, wakeTarget: null, wakePending: false, wakeAttempt: null, queuedInputs: [],
         claudeSessionId: null, sessionHandoff: null,
         lastTranscript: undefined, transcript: null, turn: null, cardTurnId: null, cardSignature: null,
         cardMenu: null, cardMenuScreenHash: null, menuConfirm: null, menuPage: 0,

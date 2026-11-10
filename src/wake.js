@@ -60,7 +60,9 @@ export class Wake {
       // from the old pane still tearing down; assigning any of them mid-switch
       // would undo the switch. Session attribution resumes on the next probe.
       if (item.wakeAttempt || item.wakePending || item.dormant) return;
-      const changed = facts.cli !== item.cli || facts.cwd !== item.cwd;
+      // A transient unknown process must not erase an established session engine.
+      const observedCli = facts.cli ?? item.cli, observedCwd = facts.cwd ?? item.cwd;
+      const changed = observedCli !== item.cli || observedCwd !== item.cwd;
       let id = changed ? null : item.sessionId, source = changed ? null : item.sessionSource;
       if (facts.cli === 'claude') {
         id = (facts.sessionVerified ? facts.sessionId : null) ?? (changed ? null : item.sessionId) ?? item.claudeSessionId ?? null;
@@ -76,7 +78,9 @@ export class Wake {
         }
       }
       if (changed || id !== item.sessionId || source !== item.sessionSource) {
-        Object.assign(item, { cli: facts.cli, cwd: facts.cwd, sessionId: id, sessionSource: source, sessionVerified: source === 'verified' });
+        // Preserve the engine association of a legacy model before a real CLI change.
+        if (facts.cli && item.cli && facts.cli !== item.cli && item.model && item.modelCli == null) item.modelCli = item.cli;
+        Object.assign(item, { cli: observedCli, cwd: observedCwd, sessionId: id, sessionSource: source, sessionVerified: source === 'verified' });
         state.cardPending = state.forceTurnCard = true;
       }
     });
@@ -115,6 +119,16 @@ export class Wake {
     const b = this.bridge;
     binding = b.store.binding(binding.chatId, binding.topicId);
     if (!binding || binding.frozen) return;
+    // Only a missing engine may inherit the group default; never replace one
+    // saved on the session just because the group later changed.
+    if (!binding.cli) {
+      const fallback = b.registry?.get?.(binding.chatId)?.cli;
+      if (CLI_TABLE.some(row => row.cli === fallback)) {
+        if (await b.updateGeneration(binding, { cli: fallback }) === false) return;
+        binding = b.store.binding(binding.chatId, binding.topicId);
+        if (!binding) return;
+      }
+    }
     const row = CLI_TABLE.find(row => row.cli === binding.cli);
     const replay = ['codex', 'pi'].includes(binding.cli) && !binding.sessionId && binding.sessionReplay;
     // freshLaunch: the group default CLI is launched by run(); no session id exists yet.
@@ -205,7 +219,17 @@ export class Wake {
         const resume = binding.sessionId ? row.resume.replace('{id}', binding.sessionId) : null;
         const launch = binding.cliCommand && !/\b(?:resume|--session)\b/i.test(binding.cliCommand) ? binding.cliCommand : row.cli;
         const base = resume ?? launch;
-        const remembered = resume || launch === row.launch || launch === row.cli ? b.modelFor?.(binding) ?? null : null;
+        const typedLaunch = !resume && binding.cliCommandSentAt != null && binding.cliCommand === launch;
+        const remembered = !typedLaunch && (resume || launch === row.launch || launch === row.cli) ? b.modelFor?.(binding) ?? null : null;
+        const freshTopic = binding.freshLaunch && !binding.sessionId && (binding.modelFreshTopic === true ||
+          (binding.modelFreshTopic === undefined && !binding.identity && !binding.sessionReplay));
+        // Pin the actual automatic launch choice before starting it, so even a
+        // session that goes idle before its first transcript keeps that model.
+        if (remembered && freshTopic) {
+          if (await b.updateGeneration(binding, { model: remembered, modelCli: row.cli }) === false) return;
+          binding = b.store.binding(binding.chatId, binding.topicId);
+          if (!binding) return;
+        }
         const rememberedArgs = modelArgs(row, remembered);
         const command = rememberedArgs ? `${base} ${rememberedArgs}` : base;
         terminal = await b.backend.backends.get('hc').create(instructions ? `${command} ${instructions}` : command, binding.cwd,
@@ -246,7 +270,7 @@ export class Wake {
       if (!b.sameGeneration(binding, current) || data.bindings.some(item => item !== current && item.paneId === terminal.pane_id)) return null;
       const generation = randomUUID();
       Object.assign(current, { paneId: terminal.pane_id, identity: b.backend.identity(fresh), generation,
-        dormant: false, frozen: false, freshLaunch: null, wakePending: false, wakeTarget: null, wakeAttempt: null, wakeCardId: null,
+        dormant: false, frozen: false, freshLaunch: null, modelFreshTopic: false, wakePending: false, wakeTarget: null, wakeAttempt: null, wakeCardId: null,
         firstWakeCardId: current.freshLaunch && current.topicRoot?.type === 'user' ? current.wakeCardId : null,
         unknownSessionNotified: false, allowDesktop: true, nonce: randomUUID(), menuNonce: randomUUID(),
         pendingCard: null, pendingMenuCard: null, cardMenu: null, menuConfirm: null, menuPage: 0,

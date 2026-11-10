@@ -2,9 +2,14 @@ import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { resolve, join, isAbsolute, dirname } from 'node:path';
 import { runtimePaths } from './runtime.js';
+import { cleanModel, safeModelValue } from './group-model.js';
 
 const validLabels = labels => labels && typeof labels === 'object' && !Array.isArray(labels) &&
   Object.values(labels).every(value => typeof value === 'string');
+const validDefaultModels = models => models && typeof models === 'object' && !Array.isArray(models) &&
+  Object.entries(models).every(([cli, value]) => /^[a-z][a-z0-9-]*$/.test(cli) && value && typeof value === 'object' &&
+    !Array.isArray(value) && cleanModel(value) &&
+    (value.provider === undefined || safeModelValue(value.provider)) && (value.effort === undefined || safeModelValue(value.effort)));
 
 export async function loadConfig(env = process.env) {
   if (!env.FEISHU_APP_ID || !env.FEISHU_APP_SECRET) throw new Error('Set FEISHU_APP_ID and FEISHU_APP_SECRET on the runtime machine');
@@ -15,6 +20,7 @@ export async function loadConfig(env = process.env) {
   if (typeof config.defaultCwd !== 'string' || !isAbsolute(config.defaultCwd)) throw new Error('defaultCwd must be an absolute path');
   if (!await stat(config.defaultCwd).then(info => info.isDirectory(), () => false)) throw new Error('defaultCwd must be an existing directory');
   if (config.labels !== undefined && !validLabels(config.labels)) throw new Error('Invalid labels');
+  if (config.defaultModels !== undefined && !validDefaultModels(config.defaultModels)) throw new Error('Invalid defaultModels');
   if (config.groups !== undefined) {
     if (!config.groups || typeof config.groups !== 'object' || Array.isArray(config.groups)) throw new Error('Invalid groups configuration');
     for (const [chatId, group] of Object.entries(config.groups)) {
@@ -25,6 +31,7 @@ export async function loadConfig(env = process.env) {
           !await stat(group.cwd).then(info => info.isDirectory(), () => false))) throw new Error('group cwd must be an existing absolute directory');
       for (const key of ['project', 'machine']) if (group[key] !== undefined && typeof group[key] !== 'string') throw new Error('Invalid group metadata');
       if (group.labels !== undefined && !validLabels(group.labels)) throw new Error('Invalid group labels');
+      if (group.defaultModels !== undefined && !validDefaultModels(group.defaultModels)) throw new Error('Invalid group defaultModels');
     }
   }
   // Credentials are never read from JSON, nor returned as part of the config.
@@ -39,6 +46,7 @@ export async function loadConfig(env = process.env) {
       !['newest', 'warn'].includes(sessionFollow)) throw new Error('Invalid backend/sessionFollow configuration');
   return { chatIds: config.chatIds, operatorOpenIds: config.operatorOpenIds, defaultCwd: config.defaultCwd,
     ...(config.labels === undefined ? {} : { labels: config.labels }),
+    ...(config.defaultModels === undefined ? {} : { defaultModels: config.defaultModels }),
     ...(config.groups === undefined ? {} : { groups: config.groups }),
     backends, newTerminalBackend, sessionFollow, idleMinutes,
     stateFile: resolve(dirname(filename), config.stateFile || join(homedir(), '.local/state/feishu-terminal/bridge.json')),

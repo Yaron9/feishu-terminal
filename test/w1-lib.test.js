@@ -229,7 +229,9 @@ test('config file accepts multiple groups and validates per-group ACL and cwd', 
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, 'config.json');
   const base = { chatIds: ['oc_test1', 'oc_test2'], operatorOpenIds: ['ou_test'], defaultCwd: dir,
-    labels: { global: 'yes' }, groups: { oc_test2: { cwd: dir, project: 'two', operatorOpenIds: ['ou_second'], labels: { group: 'yes' } } } };
+    labels: { global: 'yes' }, defaultModels: { codex: { model: 'default-terra', effort: 'high' } },
+    groups: { oc_test2: { cwd: dir, project: 'two', operatorOpenIds: ['ou_second'], labels: { group: 'yes' },
+      defaultModels: { pi: { model: 'example-model', provider: 'example-provider' } } } } };
   const env = { FEISHU_APP_ID: 'fixture', FEISHU_APP_SECRET: 'fixture', FEISHU_TERMINAL_CONFIG: file };
   await writeFile(file, JSON.stringify(base));
   const loaded = await loadConfig(env);
@@ -237,12 +239,20 @@ test('config file accepts multiple groups and validates per-group ACL and cwd', 
   assert.equal(loadedRegistry.list().length, 2);
   assert.deepEqual(loadedRegistry.get('oc_test1').labels, { global: 'yes' });
   assert.deepEqual(loadedRegistry.get('oc_test2').labels, { group: 'yes' });
+  assert.deepEqual(loadedRegistry.get('oc_test1').defaultModels.codex, { model: 'default-terra', effort: 'high' });
+  assert.deepEqual(loadedRegistry.get('oc_test2').defaultModels.pi, { model: 'example-model', provider: 'example-provider' });
+  loadedRegistry.get('oc_test2').defaultModels.pi.model = 'mutated';
+  assert.equal(loadedRegistry.get('oc_test2').defaultModels.pi.model, 'example-model');
+  for (const bad of [null, [], { codex: { model: 'x && unsafe' } }, { codex: { model: 'safe', effort: false } }]) {
+    await writeFile(file, JSON.stringify({ ...base, defaultModels: bad }));
+    await assert.rejects(loadConfig(env), /Invalid defaultModels/);
+  }
   for (const bad of [null, [], { invalid: 1 }]) {
     await writeFile(file, JSON.stringify({ ...base, labels: bad }));
     await assert.rejects(loadConfig(env), /Invalid labels/);
   }
   for (const groups of [[], { oc_test2: { operatorOpenIds: ['invalid'] } }, { oc_test2: { cwd: 'relative' } },
-    { oc_test2: { labels: { invalid: false } } }]) {
+    { oc_test2: { labels: { invalid: false } } }, { oc_test2: { defaultModels: { codex: { model: 'bad model' } } } }]) {
     await writeFile(file, JSON.stringify({ ...base, groups }));
     await assert.rejects(loadConfig(env));
   }

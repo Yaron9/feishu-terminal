@@ -11,6 +11,7 @@
  * @property {string} [project]
  * @property {string} [cwd]
  * @property {string} [cli] Default CLI key from CLI_TABLE; absent preserves shell startup.
+ * @property {Object<string, {model: string, provider?: string, effort?: string}>} [defaultModels] Per-CLI fallback model.
  * @property {string} [instructionsFile] Absolute path to project instructions.
  * @property {string} [machine]
  * @property {Object<string, string>} [labels] Labels passed to newly created terminals.
@@ -24,7 +25,8 @@
 export function createConfigRegistry(config) {
   const ids = [...new Set([...(config.chatIds ?? []), ...Object.keys(config.groups ?? {})])];
   const entries = ids.map(chatId => ({ chatId, cwd: config.defaultCwd,
-    ...(config.labels === undefined ? {} : { labels: config.labels }), ...config.groups?.[chatId],
+    ...(config.labels === undefined ? {} : { labels: config.labels }),
+    ...(config.defaultModels === undefined ? {} : { defaultModels: config.defaultModels }), ...config.groups?.[chatId],
     operatorOpenIds: config.groups?.[chatId]?.operatorOpenIds ?? config.operatorOpenIds ?? [] }));
   const groups = new Map(entries.map(entry => [entry.chatId, entry]));
   const copy = entry => {

@@ -267,6 +267,11 @@ Registry groups may provide `isOperator(openId) => boolean` to decide operator a
 `source` 始终为 `feishu-terminal`。绑定已有终端不会更改其标签。旧版 herdr 后端不支持创建标签。
 未配置的目录和权限继承全局值，显式空权限数组表示禁止控制。
 
+群配置可选 `defaultModels: { codex: { model: 'example-model', effort: 'high' } }`，顶层配置也可提供默认值，群配置优先。
+模型名、可选 provider 和 effort 均须为安全的标识符。已有话题恢复时优先使用该话题实际使用的模型，否则使用群默认模型；
+新话题首次启动优先使用该群该引擎最近一次观察到的模型，其次才使用群默认模型。未配置时保留 CLI 自身默认值，
+用户手写的 CLI 命令不追加模型参数；宿主应将实际使用的默认引擎及模型配置到 registry。
+
 宿主可向 `createBridge` 传入 `onTerminal(info)`，在新建或恢复话题终端后接收
 `{ chatId, topicId, member, terminal, title }`；`member` 为成员 key 或 `null`，`terminal` 与绑定的 pane 地址格式一致。
 回调不会阻塞消息处理，异常只记录 `on_terminal_failed`；绑定已有终端不会触发该回调。

@@ -83,6 +83,8 @@ test('a completed turn records the model for its group and CLI', async t => {
   pane.agent_status = 'done';
   await poll(2000);
   assert.deepEqual(h.store.data.groupModels.oc_test.codex, { model: 'gpt-5.1-codex-mini', effort: 'high' });
+  assert.deepEqual(binding().model, { model: 'gpt-5.1-codex-mini', effort: 'high' });
+  assert.equal(binding().modelCli, 'codex');
 
   // A /model pick in the terminal shows up on the next turn's transcript.
   pane.agent_status = 'working';
@@ -92,10 +94,11 @@ test('a completed turn records the model for its group and CLI', async t => {
   pane.agent_status = 'done';
   await poll(2000);
   assert.deepEqual(h.store.data.groupModels.oc_test.codex, { model: 'gpt-5.6-luna' });
+  assert.deepEqual(binding().model, { model: 'gpt-5.6-luna' });
 });
 
 // Step 3b: launch and resume read that memory; other groups stay unchanged.
-async function harness(t, { groupCli = 'codex' } = {}) {
+async function harness(t, { groupCli = 'codex', defaultModels } = {}) {
   const home = await mkdtemp(join(process.cwd(), '.test-w16s5-'));
   const cwd = 'C:\\fixture\\project';
   let time = Date.now(), sequence = 0;
@@ -131,7 +134,8 @@ async function harness(t, { groupCli = 'codex' } = {}) {
   const backend = new Backends([new HcBackend(client)]);
   const follow = new SessionFollow({ home, procRoot: join(home, 'absent-proc'), now, sleep: async ms => { time += ms; } });
   const config = { chatIds: ['oc_test', 'oc_other'], operatorOpenIds: ['ou_test'], defaultCwd: 'C:\\fixture\\default',
-    groups: { oc_test: { cwd, ...(groupCli ? { cli: groupCli } : {}) }, oc_other: { cwd, ...(groupCli ? { cli: groupCli } : {}) } } };
+    groups: { oc_test: { cwd, ...(groupCli ? { cli: groupCli } : {}), ...(defaultModels ? { defaultModels } : {}) },
+      oc_other: { cwd, ...(groupCli ? { cli: groupCli } : {}) } } };
   const bridge = new Bridge({ backend, feishu, store, config, now, adapters: {}, sessionFollow: follow,
     audit: async () => {}, onError: error => errors.push(error),
     wakeOptions: { timeoutMs: 20000, sleep: async ms => { time += ms; await h.onSleep(); } } });
@@ -147,6 +151,124 @@ async function harness(t, { groupCli = 'codex' } = {}) {
 }
 
 const codexLaunch = CLI_TABLE.find(row => row.cli === 'codex').launch;
+
+test('a model observation updates the binding even when group memory already matches', async t => {
+  const h = await harness(t);
+  await h.store.bind({ chatId: 'oc_test', topicId: 'same-group-model', paneId: 'pending:same', identity: null,
+    cli: 'codex', cwd: h.cwd, sessionId: 'session', dormant: true, queuedInputs: [] });
+  h.store.data.groupModels = { oc_test: { codex: { model: 'same-model' } } };
+  await h.bridge.rememberModel(h.store.list()[0], { model: 'same-model' });
+  assert.deepEqual(h.store.list()[0].model, { model: 'same-model' });
+  assert.equal(h.store.list()[0].modelCli, 'codex');
+});
+
+test('an outdated engine observation cannot overwrite the current session model', async t => {
+  const h = await harness(t);
+  await h.store.bind({ chatId: 'oc_test', topicId: 'changed-engine', paneId: 'pending:changed', identity: null,
+    cli: 'pi', cwd: h.cwd, sessionId: 'session', dormant: true, queuedInputs: [] });
+  const old = h.store.list()[0];
+  await h.store.update('oc_test', 'changed-engine', { cli: 'codex' });
+  await h.bridge.rememberModel(old, { model: 'pi-only-model' });
+  assert.equal(h.store.list()[0].model, undefined);
+  assert.equal(h.store.data.groupModels?.oc_test?.codex, undefined);
+});
+
+test('existing topics keep their own models even when another topic updates the group', async t => {
+  const h = await harness(t, { defaultModels: { codex: { model: 'fallback-terra' } } });
+  for (const [id, model] of [['topic-a', 'model-x'], ['topic-b', 'model-y']]) {
+    await h.store.bind({ chatId: 'oc_test', topicId: id, paneId: `pending:${id}`, identity: null,
+      cli: 'codex', cwd: h.cwd, sessionId: `session-${id}`, cliCommand: codexLaunch,
+      dormant: true, queuedInputs: [], model: { model }, modelCli: 'codex' });
+  }
+  const [a, b] = h.store.list();
+  await h.bridge.rememberModel(a, { model: 'model-x' });
+  await h.bridge.rememberModel(b, { model: 'model-y' });
+  assert.deepEqual(h.store.data.groupModels.oc_test.codex, { model: 'model-y' });
+  h.onRun = term => h.ready(term);
+  await h.bridge.wake.ensure(h.store.binding('oc_test', 'topic-a'));
+  assert.match(h.runs()[0].params.line, /-m model-x(?:\s|$)/);
+  assert.doesNotMatch(h.runs()[0].params.line, /model-y|fallback-terra/);
+});
+
+test('an existing session without a matching own model uses the registry default, not group history', async t => {
+  const h = await harness(t, { defaultModels: { codex: { model: 'fallback-terra', effort: 'high' } } });
+  h.store.data.groupModels = { oc_test: { codex: { model: 'other-topic-model' } } };
+  await h.store.bind({ chatId: 'oc_test', topicId: 'existing', paneId: 'pending:existing', identity: null,
+    cli: 'codex', cwd: h.cwd, sessionId: 'existing-session', dormant: true, queuedInputs: [],
+    model: { model: 'model-for-pi' }, modelCli: 'pi' });
+  h.onRun = term => h.ready(term);
+  await h.bridge.wake.ensure(h.store.list()[0]);
+  assert.match(h.runs()[0].params.line, /-m fallback-terra -c model_reasoning_effort=high/);
+  assert.doesNotMatch(h.runs()[0].params.line, /other-topic-model|model-for-pi/);
+});
+
+test('a new topic uses group memory before its registry default, then pins its launch model', async t => {
+  const h = await harness(t, { defaultModels: { codex: { model: 'fallback-terra' } } });
+  h.store.data.groupModels = { oc_test: { codex: { model: 'group-model' } } };
+  h.onRun = term => h.ready(term);
+  await h.bridge.handle(message('new topic', 'new-topic', 'new-topic'));
+  assert.match(h.runs()[0].params.line, /-m group-model(?:\s|$)/);
+  assert.deepEqual(h.binding().model, { model: 'group-model' });
+  assert.equal(h.binding().modelCli, 'codex');
+  await h.store.transaction(data => { data.groupModels.oc_test.codex = { model: 'later-model' }; });
+  await h.store.update('oc_test', 'new-topic', { dormant: true, sessionId: 'new-topic-session' });
+  h.terminals.get('t1').state = 'finished';
+  await h.bridge.wake.ensure(h.store.binding('oc_test', 'new-topic'));
+  assert.match(h.runs()[1].params.line, /-m group-model(?:\s|$)/);
+  assert.doesNotMatch(h.runs()[1].params.line, /later-model/);
+});
+
+test('a new topic uses the group default when no model has been remembered', async t => {
+  const h = await harness(t, { defaultModels: { codex: { model: 'fallback-terra' } } });
+  h.onRun = term => h.ready(term);
+  await h.bridge.handle(message('new topic', 'default-topic', 'default-topic'));
+  assert.match(h.runs()[0].params.line, /-m fallback-terra(?:\s|$)/);
+  assert.deepEqual(h.binding().model, { model: 'fallback-terra' });
+});
+
+test('an existing topic explicitly restarting in a new terminal does not inherit another topic model', async t => {
+  for (const hasOwn of [true, false]) {
+    const h = await harness(t, { defaultModels: { codex: { model: 'fallback-terra' } } });
+    h.store.data.groupModels = { oc_test: { codex: { model: 'other-topic-model' } } };
+    await h.store.bind({ chatId: 'oc_test', topicId: 'retry-existing', paneId: 'hc:old', identity: { terminalId: 'old' },
+      cli: 'codex', cwd: h.cwd, sessionId: null, freshLaunch: true, modelFreshTopic: false, dormant: true, queuedInputs: [],
+      ...(hasOwn ? { model: { model: 'own-model' }, modelCli: 'codex' } : {}) });
+    h.onRun = term => h.ready(term);
+    await h.bridge.wake.ensure(h.store.list()[0]);
+    assert.match(h.runs()[0].params.line, hasOwn ? /-m own-model(?:\s|$)/ : /-m fallback-terra(?:\s|$)/);
+    assert.doesNotMatch(h.runs()[0].params.line, /other-topic-model/);
+  }
+});
+
+test('an unknown process observation keeps a saved engine and real changes preserve the model association', async t => {
+  const h = await harness(t), raw = h.create(), pane = await h.backend.get(`hc:${raw.address}`);
+  await h.store.bind({ chatId: 'oc_test', topicId: 'observed', paneId: pane.pane_id, identity: h.backend.identity(pane),
+    cli: 'codex', cwd: h.cwd, sessionId: 'saved-session', model: { model: 'codex-model' }, dormant: false });
+  let facts = { cli: null, cwd: null, sessionId: null, sessionVerified: false };
+  h.follow = h.bridge.sessionFollow;
+  h.follow.describe = async () => facts;
+  await h.bridge.wake.observe(h.store.list()[0], pane);
+  assert.equal(h.store.list()[0].cli, 'codex');
+  assert.equal(h.store.list()[0].sessionId, 'saved-session');
+  facts = { cli: 'pi', cwd: h.cwd, sessionId: null, sessionVerified: false };
+  h.advance();
+  await h.bridge.wake.observe(h.store.list()[0], pane);
+  assert.equal(h.store.list()[0].cli, 'pi');
+  assert.equal(h.store.list()[0].modelCli, 'codex');
+  assert.equal(h.bridge.modelFor(h.store.list()[0]), null);
+});
+
+test('wake keeps an existing engine and only inherits the group engine when missing', async t => {
+  for (const existing of [true, false]) {
+    const h = await harness(t);
+    await h.store.bind({ chatId: 'oc_test', topicId: 'engine-topic', paneId: 'pending:engine', identity: null,
+      cli: existing ? 'pi' : null, cwd: h.cwd, sessionId: 'saved-session', dormant: true, queuedInputs: [] });
+    h.onRun = term => h.ready(term, 'idle', existing ? 'pi' : 'codex');
+    await h.bridge.wake.ensure(h.store.list()[0]);
+    assert.match(h.runs()[0].params.line, existing ? /^pi --session saved-session/ : /^codex resume saved-session/);
+    assert.equal(h.store.list()[0].cli, existing ? 'pi' : 'codex');
+  }
+});
 
 test('a new topic launches with the group model; a group without memory is unchanged', async t => {
   const h = await harness(t);
@@ -169,6 +291,7 @@ test('a resumed topic reapplies the remembered model and effort', async t => {
   const h = await harness(t);
   await h.store.bind({ chatId: 'oc_test', topicId: 'resume-topic', paneId: 'pending:resume-topic', identity: null,
     cli: 'codex', cwd: h.cwd, sessionId: 'same-session', sessionSource: 'probe', cliCommand: codexLaunch,
+    model: { model: 'gpt-5.1-codex-mini', effort: 'high' }, modelCli: 'codex',
     dormant: true, queuedInputs: [{ id: randomUUID(), type: 'input', text: 'again' }] });
   h.store.data.groupModels = { oc_test: { codex: { model: 'gpt-5.1-codex-mini', effort: 'high' } } };
   h.onRun = term => h.ready(term);
@@ -188,6 +311,7 @@ test('pi launch and resume use its provider/model template', async t => {
   const h2 = await harness(t, { groupCli: 'pi' });
   await h2.store.bind({ chatId: 'oc_test', topicId: 'pi-resume', paneId: 'pending:pi-resume', identity: null,
     cli: 'pi', cwd: h2.cwd, sessionId: 'pi-session', sessionSource: 'probe', cliCommand: 'pi',
+    model: { provider: 'magpie', model: 'auto/glm-5.3' }, modelCli: 'pi',
     dormant: true, queuedInputs: [{ id: randomUUID(), type: 'input', text: 'again' }] });
   h2.store.data.groupModels = { oc_test: { pi: { provider: 'magpie', model: 'auto/glm-5.3' } } };
   h2.onRun = term => h2.ready(term, 'idle', 'pi');
@@ -223,6 +347,30 @@ test('member bindings key by chat plus member and other groups stay unchanged', 
     `${codexLaunch} -m gpt-5.1-codex-mini`,
     `${codexLaunch} -m gpt-5.6-luna`,
   ].sort(), 'member, group-default and other-group launches each get their own memory');
+});
+
+test('a typed bare CLI command is not decorated with a saved or default model', async t => {
+  for (const command of ['codex', 'codex --custom-flag']) {
+    const h = await harness(t, { defaultModels: { codex: { model: 'fallback-terra' } } });
+    h.store.data.groupModels = { oc_test: { codex: { model: 'group-model' } } };
+    await h.store.bind({ chatId: 'oc_test', topicId: 'typed-topic', paneId: 'hc:old', identity: { terminalId: 'old' },
+      cli: 'codex', cwd: h.cwd, sessionId: null, cliCommand: command, cliCommandSentAt: 1234,
+      model: { model: 'own-model' }, modelCli: 'codex', modelFreshTopic: false, freshLaunch: true,
+      dormant: true, queuedInputs: [] });
+    h.onRun = terminal => h.ready(terminal);
+    await h.bridge.wake.ensure(h.store.list()[0]);
+    assert.equal(h.runs()[0].params.line, command);
+  }
+});
+
+test('an automatic engine switch still uses its new group default model', async t => {
+  const h = await harness(t, { defaultModels: { codex: { model: 'fallback-terra' } } });
+  await h.store.bind({ chatId: 'oc_test', topicId: 'switch-topic', paneId: 'hc:old', identity: { terminalId: 'old' },
+    cli: 'codex', cwd: h.cwd, sessionId: null, cliCommand: codexLaunch, cliCommandSentAt: null,
+    modelFreshTopic: false, freshLaunch: true, dormant: true, queuedInputs: [] });
+  h.onRun = terminal => h.ready(terminal);
+  await h.bridge.wake.ensure(h.store.list()[0]);
+  assert.equal(h.runs()[0].params.line, `${codexLaunch} -m fallback-terra`);
 });
 
 // A command the user typed keeps exactly what it already contains.
