@@ -3,9 +3,15 @@ import { constants } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 
+const WINDOWS_WRITE_RETRY_DELAYS = [50, 100, 200, 400, 800];
+const WINDOWS_TRANSIENT_ERRORS = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const atomicFsDefaults = { mkdir, open, rename, unlink };
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
 export class Store {
-  constructor(file, { dedupeLimit = 10000, cardSchemaLimit = 4096, now = Date.now } = {}) {
-    Object.assign(this, { file, dedupeLimit, cardSchemaLimit, now });
+  constructor(file, { dedupeLimit = 10000, cardSchemaLimit = 4096, now = Date.now,
+    atomicFs = atomicFsDefaults, atomicPlatform = process.platform, atomicSleep = sleep } = {}) {
+    Object.assign(this, { file, dedupeLimit, cardSchemaLimit, now, atomicFs, atomicPlatform, atomicSleep });
     this.data = { version: 2, bindings: [], seen: [] }; this.queue = Promise.resolve();
   }
   async load() {
@@ -98,21 +104,45 @@ export class Store {
   maintain(actionNow) {
     return this.transaction(() => {});
   }
-  async write(data) {
-    await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
-    const temp = this.file + '.' + randomUUID() + '.tmp';
-    let handle;
-    try {
-      handle = await open(temp, 'wx', 0o600);
-      await handle.writeFile(JSON.stringify(data)); await handle.sync(); await handle.close(); handle = null;
-      await rename(temp, this.file);
-      // Persist the rename on filesystems supporting directory fsync.
-      if (process.platform !== 'win32') {
-        const directory = await open(dirname(this.file), 'r');
-        try { await directory.sync(); } finally { await directory.close(); }
+  async retryCleanup(action) {
+    for (let attempt = 0; ; attempt++) {
+      try { return await action(); }
+      catch (error) {
+        if (this.atomicPlatform !== 'win32' || !WINDOWS_TRANSIENT_ERRORS.has(error.code) || attempt >= WINDOWS_WRITE_RETRY_DELAYS.length)
+          throw error;
+        await this.atomicSleep(WINDOWS_WRITE_RETRY_DELAYS[attempt]);
       }
-    } finally {
-      await handle?.close(); await unlink(temp).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    }
+  }
+  async write(data) {
+    const payload = JSON.stringify(data), fs = this.atomicFs;
+    for (let attempt = 0; ; attempt++) {
+      // Rebuild the temporary file for each attempt: writeFile may have failed
+      // after a partial write, so replaying it on the same handle is unsafe.
+      const temp = this.file + '.' + randomUUID() + '.tmp';
+      let handle, created = false, failure, cleanupFailure;
+      try {
+        await fs.mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
+        handle = await fs.open(temp, 'wx', 0o600); created = true;
+        await handle.writeFile(payload); await handle.sync(); await handle.close(); handle = null;
+        await fs.rename(temp, this.file); created = false;
+        // Persist the rename on filesystems supporting directory fsync.
+        if (this.atomicPlatform !== 'win32') {
+          const directory = await fs.open(dirname(this.file), 'r');
+          try { await directory.sync(); } finally { await directory.close(); }
+        }
+      } catch (error) { failure = error; }
+      if (handle) try { await this.retryCleanup(() => handle.close()); } catch (error) { cleanupFailure = error; }
+      if (created) try {
+        await this.retryCleanup(() => fs.unlink(temp).catch(error => { if (error.code !== 'ENOENT') throw error; }));
+      } catch (error) { cleanupFailure ??= error; }
+      // Never silently continue if an owned handle or temporary file could not
+      // be cleaned up. The transaction remains uncommitted in memory.
+      if (cleanupFailure) throw failure ?? cleanupFailure;
+      if (!failure) return;
+      if (this.atomicPlatform !== 'win32' || !WINDOWS_TRANSIENT_ERRORS.has(failure.code) || attempt >= WINDOWS_WRITE_RETRY_DELAYS.length)
+        throw failure;
+      await this.atomicSleep(WINDOWS_WRITE_RETRY_DELAYS[attempt]);
     }
   }
   // Claim BEFORE executing. This is at-most-once within the bounded retained
