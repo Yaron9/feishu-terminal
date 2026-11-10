@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { CLI_TABLE, lookupCli, sameCwd, instructionsArg, modelArgs } from './cli-table.js';
 import { screenCard } from './render.js';
 import { topicTitle } from './topics.js';
+import { terminalLabels } from './terminal-labels.js';
 
 const ended = error => ['pane_not_found', 'terminal_finished', 'not_found'].includes(error.code);
 
@@ -201,7 +202,9 @@ export class Wake {
         const rememberedArgs = modelArgs(row, remembered);
         const command = rememberedArgs ? `${base} ${rememberedArgs}` : base;
         terminal = await b.backend.backends.get('hc').create(instructions ? `${command} ${instructions}` : command, binding.cwd,
-          { labels: { 'ft.woken': '1', ...(binding.sessionId ? { session: binding.sessionId } : {}) }, ...(parentId ? { parent: parentId } : {}) });
+          { labels: terminalLabels(b.registry, binding.chatId, { 'ft.woken': '1', ...(binding.sessionId ? { session: binding.sessionId } : {}) }),
+            ...(parentId ? { parent: parentId } : {}) });
+        b.notifyTerminal?.(binding, terminal);
         await b.store.transaction(data => { (data.createdTerminals ??= []).push(terminal.terminal_id); });
       }
       await b.updateGeneration(binding, { wakeTarget: { paneId: terminal.pane_id, identity: b.backend.identity(terminal) },

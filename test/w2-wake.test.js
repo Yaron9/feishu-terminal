@@ -10,7 +10,7 @@ import { HcBackend } from '../src/backends/hc.js';
 import { ClaudeTranscript, projectDirectory } from '../src/transcripts/claude.js';
 import { mockFeishu, message } from './helpers.js';
 
-async function harness(t, { cli = 'pi', known = true, ready = 'idle' } = {}) {
+async function harness(t, { cli = 'pi', known = true, ready = 'idle', labels, onTerminal } = {}) {
   const home = await mkdtemp(new URL('../.test-w2-', import.meta.url)), cwd = 'C:\\fixture\\project';
   let time = Date.now(), sequence = 0, callbackSequence = 0;
   const now = () => time, terminals = new Map(), calls = [], errors = [];
@@ -54,9 +54,10 @@ async function harness(t, { cli = 'pi', known = true, ready = 'idle' } = {}) {
   const store = await new Store(join(home, 'state.json')).load(), feishu = mockFeishu(now);
   const backend = new Backends([new HcBackend(client)]);
   const follow = new SessionFollow({ home, procRoot: join(home, 'absent-proc'), now, sleep: async ms => { time += ms; } });
-  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], defaultCwd: cwd };
+  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], defaultCwd: cwd,
+    ...(labels ? { groups: { oc_test: { labels } } } : {}) };
   const bridge = new Bridge({ backend, feishu, store, config, now, adapters: {}, sessionFollow: follow,
-    audit: async () => {}, onError: error => errors.push(error),
+    audit: async () => {}, onError: error => errors.push(error), onTerminal,
     wakeOptions: { timeoutMs: 1000, sleep: async ms => { time += ms; await h.onSleep(); } } });
   const old = create({ created_ms: 0 });
   if (cli !== 'pi') old.labels.session = known ? 'same' : undefined;
@@ -75,6 +76,25 @@ async function harness(t, { cli = 'pi', known = true, ready = 'idle' } = {}) {
   t.after(async () => { await bridge.stop(); await rm(home, { recursive: true, force: true }); });
   return h;
 }
+
+test('binding and opening an existing terminal never relabels or notifies; a new wake does both', async t => {
+  const notifications = [];
+  const h = await harness(t, { labels: { space: 'sample', source: 'untrusted', session: 'forged' },
+    onTerminal: info => notifications.push(info) });
+  assert.deepEqual(h.old.labels, {});
+  assert.equal(h.runs().length, 0);
+  assert.deepEqual(notifications, []);
+  assert.deepEqual(await h.bridge.openTopic(h.binding().topicId), { paneId: 'hc:t1' });
+  assert.deepEqual(h.old.labels, {});
+  assert.deepEqual(notifications, []);
+  await h.dormant();
+  h.onRun = terminal => h.ready(terminal);
+  await h.send('resume sample');
+  assert.deepEqual(h.runs()[0].params.labels, { space: 'sample', source: 'feishu-terminal', session: 'same', 'ft.woken': '1' });
+  assert.equal(notifications.length, 1);
+  assert.deepEqual(notifications[0], { chatId: h.binding().chatId, topicId: h.binding().topicId, member: null,
+    terminal: h.binding().paneId, title: 'pi' });
+});
 
 test('finished and missing terminals become dormant silently and retain probed CLI/cwd/session', async t => {
   for (const missing of [false, true]) {

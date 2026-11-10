@@ -258,7 +258,13 @@ await bridge.stop();
 
 Registry groups may provide `isOperator(openId) => boolean` to decide operator access for messages and card actions. When present, this synchronous predicate overrides `operatorOpenIds`; otherwise the existing group/global list fallback applies.
 
-`registry.get(chatId)` 返回 `{chatId, project, cwd, machine, operatorOpenIds}` 或 `null`，`list()` 返回群条目数组。
+`registry.get(chatId)` 返回 `{chatId, project, cwd, machine, operatorOpenIds, labels}` 或 `null`，`list()` 返回群条目数组。
 内置 registry 合并 `config.chatIds` 和可选的 `config.groups`；每群可配置 `project`、`cwd`、`machine`、
-`operatorOpenIds`，未配置的目录和权限继承全局值，显式空权限数组表示禁止控制。
+`operatorOpenIds` 和 `labels`。`labels` 为字符串到字符串的对象，群配置优先于全局配置；创建终端时合并这些标签，
+`source` 始终为 `feishu-terminal`。绑定已有终端不会更改其标签。旧版 herdr 后端不支持创建标签。
+未配置的目录和权限继承全局值，显式空权限数组表示禁止控制。
+
+宿主可向 `createBridge` 传入 `onTerminal(info)`，在新建或恢复话题终端后接收
+`{ chatId, topicId, member, terminal, title }`；`member` 为成员 key 或 `null`，`terminal` 与绑定的 pane 地址格式一致。
+回调不会阻塞消息处理，异常只记录 `on_terminal_failed`；绑定已有终端不会触发该回调。
 原有单群配置保持兼容；version 1 状态首次读取时自动备份并迁移。库包含上述 dormant、按需唤醒和空闲回收流程，使用 hc 启动恢复命令，标签为 `ft.woken=1` 和 `session=<id>`。恢复现有用户终端时保留原标签，不会将其标记为可回收。

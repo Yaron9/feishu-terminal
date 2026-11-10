@@ -33,7 +33,7 @@ function callbacks(card) {
   };
   visit(card); return values;
 }
-async function fixture(t, oldState) {
+async function fixture(t, oldState, { onTerminal } = {}) {
   const root = await mkdtemp(new URL('../.test-w1-', import.meta.url));
   const fake = await fakeHerdr();
   const transport = new FakeTransport(), logs = [];
@@ -44,12 +44,31 @@ async function fixture(t, oldState) {
       oc_test2: { project: 'two', cwd: join(root, 'two'), operatorOpenIds: ['ou_second'] } } };
   const registry = createConfigRegistry(config);
   const backends = new Backends([new HerdrBackend(new HerdrClient({ endpoint: fake.endpoint, timeoutMs: 500 }))], { newTerminalBackend: 'herdr' });
-  const bridge = createBridge({ config, registry, transport, backends, storeFile, auditFile, log: code => logs.push(code), clock: () => 1234 });
+  const bridge = createBridge({ config, registry, transport, backends, storeFile, auditFile, log: code => logs.push(code), clock: () => 1234, onTerminal });
   t.after(async () => { await bridge.stop(); await fake.close(); await rm(root, { recursive: true, force: true }); });
   await bridge.start({ timers: false });
   return { bridge, config, registry, transport, fake, logs, storeFile, auditFile,
     state: () => new Store(storeFile).load() };
 }
+
+test('public createBridge passes onTerminal to the bridge with the same title as topics()', async t => {
+  const notifications = [];
+  const h = await fixture(t, undefined, { onTerminal: info => notifications.push(info) });
+  await h.bridge.handle(message('A short synthetic topic'));
+  const binding = (await h.state()).list()[0];
+  assert.deepEqual(notifications, [{ chatId: binding.chatId, topicId: binding.topicId, member: null,
+    terminal: binding.paneId, title: 'A short synthetic topic' }]);
+  assert.equal((await h.bridge.topics())[0].title, notifications[0].title);
+});
+
+test('standalone labels pass through the registry with group override and defensive copies', () => {
+  const registry = createConfigRegistry({ chatIds: ['one', 'two'], labels: { shared: 'default' },
+    groups: { two: { labels: { project: 'two' } } } });
+  assert.deepEqual(registry.get('one').labels, { shared: 'default' });
+  assert.deepEqual(registry.get('two').labels, { project: 'two' });
+  registry.get('two').labels.project = 'changed';
+  assert.deepEqual(registry.get('two').labels, { project: 'two' });
+});
 
 test('public bridge isolates two groups, topics, group cwd, picker actions and operator ACL', async t => {
   const h = await fixture(t);
@@ -210,12 +229,20 @@ test('config file accepts multiple groups and validates per-group ACL and cwd', 
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, 'config.json');
   const base = { chatIds: ['oc_test1', 'oc_test2'], operatorOpenIds: ['ou_test'], defaultCwd: dir,
-    groups: { oc_test2: { cwd: dir, project: 'two', operatorOpenIds: ['ou_second'] } } };
+    labels: { global: 'yes' }, groups: { oc_test2: { cwd: dir, project: 'two', operatorOpenIds: ['ou_second'], labels: { group: 'yes' } } } };
   const env = { FEISHU_APP_ID: 'fixture', FEISHU_APP_SECRET: 'fixture', FEISHU_TERMINAL_CONFIG: file };
   await writeFile(file, JSON.stringify(base));
   const loaded = await loadConfig(env);
-  assert.equal(createConfigRegistry(loaded).list().length, 2);
-  for (const groups of [[], { oc_test2: { operatorOpenIds: ['invalid'] } }, { oc_test2: { cwd: 'relative' } }]) {
+  const loadedRegistry = createConfigRegistry(loaded);
+  assert.equal(loadedRegistry.list().length, 2);
+  assert.deepEqual(loadedRegistry.get('oc_test1').labels, { global: 'yes' });
+  assert.deepEqual(loadedRegistry.get('oc_test2').labels, { group: 'yes' });
+  for (const bad of [null, [], { invalid: 1 }]) {
+    await writeFile(file, JSON.stringify({ ...base, labels: bad }));
+    await assert.rejects(loadConfig(env), /Invalid labels/);
+  }
+  for (const groups of [[], { oc_test2: { operatorOpenIds: ['invalid'] } }, { oc_test2: { cwd: 'relative' } },
+    { oc_test2: { labels: { invalid: false } } }]) {
     await writeFile(file, JSON.stringify({ ...base, groups }));
     await assert.rejects(loadConfig(env));
   }

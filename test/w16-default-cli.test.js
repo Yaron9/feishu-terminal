@@ -20,6 +20,67 @@ test('group registry preserves optional default CLI and instructions path', () =
   assert.equal(registry.get('two').cli, undefined);
 });
 
+test('group labels reach shell creation and creation callback matches the stored topic', async t => {
+  const notifications = [];
+  const labels = { project: 'sample', source: 'untrusted' };
+  const h = await harness(t, { groupCli: null, labels, onTerminal: info => notifications.push(info) });
+  await h.bridge.handle(message('Shell request', 'root-shell-labels'));
+  assert.deepEqual(h.runs()[0].params.labels, { project: 'sample', source: 'feishu-terminal' });
+  assert.deepEqual(notifications, [{ chatId: 'oc_test', topicId: 'root-shell-labels', member: null,
+    terminal: h.binding().paneId, title: 'Shell request' }]);
+  assert.equal((await h.bridge.topics())[0].title, notifications[0].title);
+});
+
+test('group labels and callback apply to direct CLI and member topics', async t => {
+  for (const member of [false, true]) {
+    const notifications = [];
+    const h = await harness(t, { labels: { space: 'sample', source: 'untrusted' },
+      members: member ? [{ key: 'writer', name: 'Writer', cli: 'codex' }] : [],
+      onTerminal: info => notifications.push(info) });
+    h.onRun = terminal => h.ready(terminal);
+    const text = member ? 'Writer, sample prompt' : 'Sample prompt';
+    await h.bridge.handle(message(text, member ? 'member-root' : 'cli-root'));
+    assert.deepEqual(h.runs()[0].params.labels, { space: 'sample', 'ft.woken': '1', source: 'feishu-terminal' });
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].member, member ? 'writer' : null);
+    assert.equal(notifications[0].topicId, h.binding().topicId);
+    assert.equal(notifications[0].terminal, h.binding().paneId);
+    assert.equal(notifications[0].title, (await h.bridge.topics())[0].title);
+  }
+});
+
+test('resume migration receives labels and reports the existing topic', async t => {
+  const notifications = [];
+  const h = await harness(t, { groupCli: null, labels: { project: 'sample', source: 'untrusted' },
+    onTerminal: info => notifications.push(info) });
+  await h.bridge.handle(message('Original prompt', 'original'));
+  await h.store.update('oc_test', 'original', { claudeSessionId: 'same' });
+  await h.bridge.handle(message('claude --resume same', 'resume-request'));
+  assert.deepEqual(h.runs()[1].params.labels, { project: 'sample', source: 'feishu-terminal' });
+  assert.deepEqual(notifications[1], { chatId: 'oc_test', topicId: 'original', member: null,
+    terminal: 'hc:t2', title: 'Original prompt' });
+});
+
+test('terminal callback failures are isolated and never expose callback error text', async t => {
+  for (const asyncFailure of [false, true]) {
+    const h = await harness(t, { groupCli: null, onTerminal: () => {
+      if (asyncFailure) return Promise.reject(new Error('private callback detail'));
+      throw new Error('private callback detail');
+    } });
+    await h.bridge.handle(message('Safe prompt', asyncFailure ? 'async-root' : 'sync-root'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.sends().length, 1);
+    assert.deepEqual(h.errors, ['on_terminal_failed']);
+  }
+});
+
+test('terminal callback is fire-and-forget even when its promise never resolves', async t => {
+  const h = await harness(t, { groupCli: null, onTerminal: () => new Promise(() => {}) });
+  await Promise.race([h.bridge.handle(message('Nonblocking prompt', 'nonblocking-root')),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('callback blocked the turn')), 3000))]);
+  assert.equal(h.sends().length, 1);
+});
+
 test('CLI rows declare their interactive launch command', () => {
   assert.equal(CLI_TABLE.find(row => row.cli === 'codex').resume, 'codex resume {id} --no-daemon -c check_for_update_on_startup=false');
   assert.deepEqual(CLI_TABLE.map(({ cli, launch }) => [cli, launch]), [
@@ -29,7 +90,7 @@ test('CLI rows declare their interactive launch command', () => {
 
 // Fake hc backend: terminal.run records the exact command line; nothing is
 // ever executed. Shell creates arrive without a line, CLI wakes with one.
-async function harness(t, { groupCli = 'codex', timeoutMs = 20000 } = {}) {
+async function harness(t, { groupCli = 'codex', timeoutMs = 20000, labels, members, onTerminal } = {}) {
   const home = await mkdtemp(new URL('../.test-w16-', import.meta.url));
   const cwd = 'C:\\fixture\\project';
   let time = Date.now(), sequence = 0;
@@ -65,9 +126,9 @@ async function harness(t, { groupCli = 'codex', timeoutMs = 20000 } = {}) {
   const backend = new Backends([new HcBackend(client)]);
   const follow = new SessionFollow({ home, procRoot: join(home, 'absent-proc'), now, sleep: async ms => { time += ms; } });
   const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], defaultCwd: 'C:\\fixture\\default',
-    groups: { oc_test: { cwd, ...(groupCli ? { cli: groupCli } : {}) } } };
+    groups: { oc_test: { cwd, ...(groupCli ? { cli: groupCli } : {}), ...(labels ? { labels } : {}), ...(members ? { members } : {}) } } };
   const bridge = new Bridge({ backend, feishu, store, config, now, adapters: {}, sessionFollow: follow,
-    audit: async record => audits.push(record), onError: error => errors.push(error),
+    audit: async record => audits.push(record), onError: error => errors.push(error), onTerminal,
     wakeOptions: { timeoutMs, sleep: async ms => { time += ms; await h.onSleep(); } } });
   Object.assign(h, { store, feishu, backend, bridge, config, create,
     advance(ms = 2000) { time += ms; },

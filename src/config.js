@@ -3,6 +3,9 @@ import { homedir } from 'node:os';
 import { resolve, join, isAbsolute, dirname } from 'node:path';
 import { runtimePaths } from './runtime.js';
 
+const validLabels = labels => labels && typeof labels === 'object' && !Array.isArray(labels) &&
+  Object.values(labels).every(value => typeof value === 'string');
+
 export async function loadConfig(env = process.env) {
   if (!env.FEISHU_APP_ID || !env.FEISHU_APP_SECRET) throw new Error('Set FEISHU_APP_ID and FEISHU_APP_SECRET on the runtime machine');
   const filename = runtimePaths(env).configFile;
@@ -11,6 +14,7 @@ export async function loadConfig(env = process.env) {
   if (!Array.isArray(config.operatorOpenIds) || !config.operatorOpenIds.length || !config.operatorOpenIds.every(id => /^ou_[A-Za-z0-9]+$/.test(id))) throw new Error('Configure operatorOpenIds');
   if (typeof config.defaultCwd !== 'string' || !isAbsolute(config.defaultCwd)) throw new Error('defaultCwd must be an absolute path');
   if (!await stat(config.defaultCwd).then(info => info.isDirectory(), () => false)) throw new Error('defaultCwd must be an existing directory');
+  if (config.labels !== undefined && !validLabels(config.labels)) throw new Error('Invalid labels');
   if (config.groups !== undefined) {
     if (!config.groups || typeof config.groups !== 'object' || Array.isArray(config.groups)) throw new Error('Invalid groups configuration');
     for (const [chatId, group] of Object.entries(config.groups)) {
@@ -20,6 +24,7 @@ export async function loadConfig(env = process.env) {
       if (group.cwd !== undefined && (typeof group.cwd !== 'string' || !isAbsolute(group.cwd) ||
           !await stat(group.cwd).then(info => info.isDirectory(), () => false))) throw new Error('group cwd must be an existing absolute directory');
       for (const key of ['project', 'machine']) if (group[key] !== undefined && typeof group[key] !== 'string') throw new Error('Invalid group metadata');
+      if (group.labels !== undefined && !validLabels(group.labels)) throw new Error('Invalid group labels');
     }
   }
   // Credentials are never read from JSON, nor returned as part of the config.
@@ -33,6 +38,7 @@ export async function loadConfig(env = process.env) {
       !backends.every(b => ['hc', 'herdr'].includes(b)) || !backends.includes(newTerminalBackend) ||
       !['newest', 'warn'].includes(sessionFollow)) throw new Error('Invalid backend/sessionFollow configuration');
   return { chatIds: config.chatIds, operatorOpenIds: config.operatorOpenIds, defaultCwd: config.defaultCwd,
+    ...(config.labels === undefined ? {} : { labels: config.labels }),
     ...(config.groups === undefined ? {} : { groups: config.groups }),
     backends, newTerminalBackend, sessionFollow, idleMinutes,
     stateFile: resolve(dirname(filename), config.stateFile || join(homedir(), '.local/state/feishu-terminal/bridge.json')),

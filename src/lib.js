@@ -13,11 +13,12 @@ export { createBackends } from './backends/index.js';
  * Store and audit paths belong to the caller. No environment or config file is loaded.
  * @param {{config: Object, transport: import('./transport.js').Transport,
  * registry: import('./registry.js').GroupRegistry, backends: Object,
- * storeFile: string, auditFile: string, log?: Function, clock?: Function}} options
+ * storeFile: string, auditFile: string, log?: Function, clock?: Function,
+ * onTerminal?: (info: {chatId: string, topicId: string, member: string|null, terminal: string, title: string}) => void|Promise<void>}} options
  * @returns {{start: Function, handle: (rawEvent: Object) => Promise<boolean>, stop: Function, accept: Function,
  * topics: () => Promise<Object[]>, open: (topicId: string) => Promise<{paneId: string}>}}
  */
-export function createBridge({ config, transport, registry, backends, storeFile, auditFile, log = () => {}, clock = Date.now, usageReader, statusReader }) {
+export function createBridge({ config, transport, registry, backends, storeFile, auditFile, log = () => {}, clock = Date.now, usageReader, statusReader, onTerminal }) {
   if (!storeFile || !auditFile || !backends || !registry) throw new TypeError('storeFile, auditFile, backends and registry are required');
   const edge = bridgeTransport(transport);
   let core, starting, stopping, stopped = false;
@@ -38,7 +39,7 @@ export function createBridge({ config, transport, registry, backends, storeFile,
       return starting ??= (async () => {
         const store = await new Store(storeFile, { now: clock }).load();
         core = new Bridge({ config: { ...config, auditFile }, registry, backend: backends,
-          feishu: edge, store, now: clock, onError: log, usageReader, statusReader });
+          feishu: edge, store, now: clock, onError: log, usageReader, statusReader, onTerminal });
         await core.start(options);
       })();
     },

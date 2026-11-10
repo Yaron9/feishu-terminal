@@ -13,6 +13,7 @@
  * @property {string} [cli] Default CLI key from CLI_TABLE; absent preserves shell startup.
  * @property {string} [instructionsFile] Absolute path to project instructions.
  * @property {string} [machine]
+ * @property {Object<string, string>} [labels] Labels passed to newly created terminals.
  * @property {Member[]} [members] Team roster; a leading name opens that member's topic.
  * @property {string[]} operatorOpenIds
  * @property {(openId: string) => boolean} [isOperator] Overrides the operator list when present.
@@ -23,7 +24,8 @@
 export function createConfigRegistry(config) {
   const ids = [...new Set([...(config.chatIds ?? []), ...Object.keys(config.groups ?? {})])];
   const entries = ids.map(chatId => ({ chatId, cwd: config.defaultCwd,
-    ...config.groups?.[chatId], operatorOpenIds: config.groups?.[chatId]?.operatorOpenIds ?? config.operatorOpenIds ?? [] }));
+    ...(config.labels === undefined ? {} : { labels: config.labels }), ...config.groups?.[chatId],
+    operatorOpenIds: config.groups?.[chatId]?.operatorOpenIds ?? config.operatorOpenIds ?? [] }));
   const groups = new Map(entries.map(entry => [entry.chatId, entry]));
   const copy = entry => {
     if (!entry) return null;

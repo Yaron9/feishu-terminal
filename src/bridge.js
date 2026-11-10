@@ -1,4 +1,5 @@
 import { createConfigRegistry } from './registry.js';
+import { terminalLabels } from './terminal-labels.js';
 import { cardVersion, renderSchema, patchStoredCard, retirementCard } from './card-schema.js';
 import { backgroundView, screenActivity, refreshBackgroundTails } from './transcripts/background.js';
 import { planTurnTip } from './card-tips.js';
@@ -48,8 +49,8 @@ const selectedMenuSignature = menu => JSON.stringify([menu.kind, menu.title, men
   menu.items.map(item => item.label.replace(/^\d+\s*(?:s|m|h|d|seconds?|minutes?|hours?|days?)\s+ago\b/i, '<age>'))]);
 
 export class Bridge {
-  constructor({ backend, herdr, feishu, store, config, now = Date.now, audit, onError = () => {}, adapters, sessionFollow, registry, wakeOptions, reapOptions, usageReader, statusReader, readUsage }) {
-    Object.assign(this, { herdr, feishu, store, config, now, onError });
+  constructor({ backend, herdr, feishu, store, config, now = Date.now, audit, onError = () => {}, onTerminal, adapters, sessionFollow, registry, wakeOptions, reapOptions, usageReader, statusReader, readUsage }) {
+    Object.assign(this, { herdr, feishu, store, config, now, onError, onTerminal });
     this.readUsage = usageReader ?? readUsage ?? createUsageReader();
     this.readStatus = statusReader ?? createStatusReader(this.readUsage);
     this.backend = bridgeBackend(backend, herdr, onError);
@@ -64,6 +65,16 @@ export class Bridge {
     this.picker = new PanePicker(this);
     this.tree = new TerminalTree(this);
     this.adapters = adapters ?? this.createAdapters();
+  }
+  // Creation notifications must never delay or fail a message turn. Do not
+  // log callback messages: hosts may include sensitive terminal data.
+  notifyTerminal(binding, pane) {
+    if (typeof this.onTerminal !== 'function' || !binding || !pane?.pane_id) return;
+    const info = { chatId: binding.chatId, topicId: binding.topicId, member: binding.member ?? null,
+      terminal: pane.pane_id, title: listTitle(binding, topicTitle(pane, binding.sessionTitle)) };
+    Promise.resolve().then(() => this.onTerminal(info)).catch(() => {
+      try { this.onError('on_terminal_failed'); } catch { /* logging must not affect the bridge */ }
+    });
   }
   // One adapter set per machine: a remote hc terminal reads its transcripts
   // through hc (hc:mac/t42 -> mac); a local terminal keeps the local port.
@@ -492,7 +503,9 @@ export class Bridge {
       this.store.list().find(b => b.chatId === event.chatId && b.claudeSessionId === sessionId);
     if (original) {
       await this.log(event, original, 'session_resume_input', action.text);
-      const pane = await this.backend.create(action.text, this.registry.get(event.chatId)?.cwd ?? this.config.defaultCwd);
+      const pane = await this.backend.create(action.text, this.registry.get(event.chatId)?.cwd ?? this.config.defaultCwd,
+        { labels: terminalLabels(this.registry, event.chatId) });
+      this.notifyTerminal(original, pane);
       await this.store.transaction(data => {
         (data.createdTerminals ??= []).push(pane.terminal_id);
         (data.topicPointers ??= []).push({ chatId: event.chatId, oldTopicId: event.messageId,
@@ -522,6 +535,7 @@ export class Bridge {
     await this.store.bind({ chatId: event.chatId, topicId, paneId: pane.pane_id, identity, ...root.session,
       topicRoot: { type: 'user', text: action.text, createdAt: this.now() }, welcomePending: true });
     const created = this.store.binding(event.chatId, topicId);
+    this.notifyTerminal(created, pane);
     await this.verify(created); this.resubscribe();
     await this.log(event, created, 'first_input', action.text);
     await this.input(created, action.text, false, true);
@@ -1024,7 +1038,8 @@ export class Bridge {
     return this.enqueue(() => this.createPaneSerial(chatId), 'pane-create');
   }
   async createPaneSerial(chatId) {
-    const pane = await this.backend.create(null, this.registry.get(chatId)?.cwd ?? this.config.defaultCwd);
+    const pane = await this.backend.create(null, this.registry.get(chatId)?.cwd ?? this.config.defaultCwd,
+      { labels: terminalLabels(this.registry, chatId) });
     if (pane?.terminal_id) await this.store.transaction(data => {
       data.createdTerminals ??= [];
       if (!data.createdTerminals.includes(pane.terminal_id)) data.createdTerminals.push(pane.terminal_id);
