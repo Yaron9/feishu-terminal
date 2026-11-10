@@ -118,6 +118,27 @@ async function harness(t, { groupCli = 'codex', members = [JIA, YI], timeoutMs =
   return h;
 }
 
+async function deliverBesidePaused(t, fresh) {
+  const h = await harness(t);
+  h.onRun = term => h.ready(term);
+  await h.store.bind({ chatId: 'oc_test', topicId: 'old', paneId: 'hc:old', member: 'jia',
+    needs_check: true, queuedInputs: [{ id: 'old-q', type: 'input', text: 'old pending input' }], lastInputAt: 1 });
+  const done = h.bridge.deliver({ chatId: 'oc_test', member: 'jia', text: 'new input', from: 'test', fresh, timeoutMs: 30000 });
+  for (let i = 0; i < 400 && h.sends().length < 1; i++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(h.sends().length, 1, 'delivery must reach the new topic');
+  const sent = h.sends()[0];
+  assert.equal(sent.params.text, '[来自 test]\nnew input');
+  const created = h.store.list().find(binding => binding.topicId !== 'old');
+  assert.ok(created); assert.equal(created.member, 'jia');
+  assert.equal(h.store.binding('oc_test', 'old').queuedInputs[0].text, 'old pending input');
+  h.bridge.deliveryEvents.emit('turnSettled', { chatId: 'oc_test', topicId: created.topicId, turnId: 'fresh-turn', text: 'answer', sessionId: 'fresh-session' });
+  assert.deepEqual(await done, { answer: 'answer', sessionId: 'fresh-session' });
+  assert.equal(h.sends().length, 1);
+}
+
+test('fresh delivery creates a real member topic and sends once beside an existing paused topic', t => deliverBesidePaused(t, true));
+test('ordinary delivery opens a real member topic and sends once when the only topic is paused', t => deliverBesidePaused(t, false));
+
 test('a new root message that starts with a member name opens that member topic', async t => {
   const h = await harness(t);
   h.onRun = term => h.ready(term);

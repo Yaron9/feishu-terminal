@@ -57,6 +57,103 @@ function fakes({ rows = [], group } = {}) {
   return { bridge, posts, calls, delivered, binding, deliver, settle };
 }
 
+test('fresh member and group deliveries create new topics even when usable topics exist', async () => {
+  for (const member of ['jia', null]) {
+    const f = fakes({ rows: [
+      { chatId: 'oc', topicId: 'existing', ...(member ? { member } : {}), lastInputAt: 99 },
+    ] });
+    const targets = [];
+    f.bridge.deliverTo = async options => { targets.push(options.topicId); return { topicId: options.topicId }; };
+    const result = await f.deliver({ member, text: 'new conversation', fresh: true });
+    assert.deepEqual(result, { topicId: 'root-1' });
+    assert.deepEqual(targets, ['root-1']);
+    assert.equal(f.posts.length, 1);
+    assert.equal(f.calls[0].path, member ? 'createMemberTopic' : 'createDormantTopic');
+  }
+});
+
+test('fresh overrides an explicit topicId while ordinary explicit targets remain unchanged', async () => {
+  const f = fakes({ rows: [{ chatId: 'oc', topicId: 'existing', member: 'jia', lastInputAt: 10 }] });
+  f.bridge.deliverTo = async options => ({ topicId: options.topicId });
+  assert.deepEqual(await f.deliver({ member: 'jia', topicId: 'existing', text: 'new', fresh: true }), { topicId: 'root-1' });
+  assert.deepEqual(await f.deliver({ member: 'jia', topicId: 'existing', text: 'reuse' }), { topicId: 'existing' });
+  assert.equal(f.posts.length, 1);
+});
+
+test('ordinary delivery skips paused and frozen topics and chooses the next most recent', async () => {
+  const f = fakes({ rows: [
+    { chatId: 'oc', topicId: 'paused', member: 'jia', lastInputAt: 900, needs_check: true, queuedInputs: [{ id: 'q' }] },
+    { chatId: 'oc', topicId: 'frozen', member: 'jia', lastInputAt: 800, frozen: true },
+    { chatId: 'oc', topicId: 'usable', member: 'jia', lastInputAt: 200 },
+  ] });
+  f.bridge.deliverTo = async options => ({ topicId: options.topicId });
+  assert.deepEqual(await f.deliver({ member: 'jia', text: 'hello' }), { topicId: 'usable' });
+  assert.equal(f.posts.length, 0);
+});
+
+test('ordinary delivery creates a topic when all matching topics are paused or frozen', async () => {
+  for (const member of ['jia', null]) {
+    const f = fakes({ rows: [
+      { chatId: 'oc', topicId: 'paused', ...(member ? { member } : {}), lastInputAt: 900, needs_check: true, queuedInputs: [{ id: 'q' }] },
+      { chatId: 'oc', topicId: 'frozen', ...(member ? { member } : {}), lastInputAt: 800, frozen: true },
+    ] });
+    f.bridge.deliverTo = async options => ({ topicId: options.topicId });
+    assert.deepEqual(await f.deliver({ member, text: 'hello' }), { topicId: 'root-1' });
+    assert.equal(f.posts.length, 1);
+  }
+});
+
+test('a needs-check topic without a queued input retains the existing selection behavior', async () => {
+  const f = fakes({ rows: [{ chatId: 'oc', topicId: 'not-queued', member: 'jia', needs_check: true, queuedInputs: [], lastInputAt: 1 }] });
+  assert.equal(f.bridge.recentMemberTopic('oc', 'jia').topicId, 'not-queued');
+});
+
+test('concurrent fresh deliveries serialize target creation and each get a separate topic', async () => {
+  const f = fakes();
+  const send = f.bridge.feishu.send.bind(f.bridge.feishu);
+  let count = 0, releaseFirst, enteredFirst;
+  const firstEntered = new Promise(resolve => { enteredFirst = resolve; });
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+  f.bridge.feishu.send = async (...args) => {
+    count++;
+    if (count === 1) { enteredFirst(); await firstGate; }
+    return send(...args);
+  };
+  f.bridge.deliverTo = async options => ({ topicId: options.topicId });
+  const first = f.deliver({ member: 'jia', text: 'first', fresh: true });
+  const second = f.deliver({ member: 'jia', text: 'second', fresh: true });
+  await firstEntered;
+  assert.equal(count, 1, 'the second topic must not be created concurrently');
+  releaseFirst();
+  assert.deepEqual(await Promise.all([first, second]), [{ topicId: 'root-1' }, { topicId: 'root-2' }]);
+  assert.equal(f.calls.length, 2);
+});
+
+test('concurrent ordinary deliveries reuse the first created topic', async () => {
+  const f = fakes();
+  const send = f.bridge.feishu.send.bind(f.bridge.feishu);
+  let count = 0, releaseFirst, enteredFirst;
+  const firstEntered = new Promise(resolve => { enteredFirst = resolve; });
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+  f.bridge.feishu.send = async (...args) => { count++; enteredFirst(); await firstGate; return send(...args); };
+  f.bridge.deliverTo = async options => ({ topicId: options.topicId });
+  const first = f.deliver({ member: 'jia', text: 'first' });
+  const second = f.deliver({ member: 'jia', text: 'second' });
+  await firstEntered;
+  assert.equal(count, 1);
+  releaseFirst();
+  assert.deepEqual(await Promise.all([first, second]), [{ topicId: 'root-1' }, { topicId: 'root-1' }]);
+  assert.equal(count, 1); assert.equal(f.calls.length, 1);
+});
+
+test('fresh still checks the group and member before posting', async () => {
+  const f = fakes();
+  await assert.rejects(f.deliver({ member: 'missing', text: 'hello', fresh: true }), { code: 'no_member' });
+  const outside = fakes({ group: null });
+  await assert.rejects(outside.deliver({ text: 'hello', fresh: true }), { code: 'no_group' });
+  assert.deepEqual(f.posts, []); assert.deepEqual(outside.posts, []);
+});
+
 test('a member delivery picks the most recent topic of that member', async () => {
   const f = fakes({ rows: [
     { chatId: 'oc', topicId: 'old', member: 'jia', lastInputAt: 100, sessionId: 'session-old' },

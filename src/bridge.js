@@ -107,30 +107,26 @@ export class Bridge {
     tail.then(() => { if (this.queues.get(key) === tail) this.queues.delete(key); });
     return result;
   }
-  // A delivery is addressed by topic, or by member: `member` names a team
-  // member's own topic (null = the group's own topics) and the topic is found
-  // — or opened — first. Resolution is serialized per group and member, so two
-  // concurrent member calls can never open two topics; the answer itself then
-  // belongs to the per-topic chain below.
-  deliver({ chatId, topicId, member = null, text, from, timeoutMs = 30 * 60e3 } = {}) {
-    if (topicId) return this.deliverTo({ chatId, topicId, text, from, timeoutMs });
+  // Resolve topics serially per group/member. Ordinary concurrent calls can
+  // reuse one topic; an explicit fresh delivery creates its own topic.
+  deliver({ chatId, topicId, member = null, text, from, fresh = false, timeoutMs = 30 * 60e3 } = {}) {
+    if (topicId && fresh !== true) return this.deliverTo({ chatId, topicId, text, from, timeoutMs });
     const key = JSON.stringify([chatId, member, 'target']);
     const task = (this.deliveryChains.get(key) ?? Promise.resolve()).catch(() => {})
-      .then(() => this.deliverTarget({ chatId, member, text, from }));
+      .then(() => this.deliverTarget({ chatId, member, text, from, fresh }));
     this.deliveryChains.set(key, task);
     const forget = () => { if (this.deliveryChains.get(key) === task) this.deliveryChains.delete(key); };
     task.then(forget, forget);
     return task.then(resolved => this.deliverTo({ chatId, topicId: resolved, text, from, timeoutMs }));
   }
-  // The target of a member delivery: the member's most recent non-frozen topic,
-  // or a brand-new one. Rejections happen before anything is posted.
-  async deliverTarget({ chatId, member, text, from }) {
+  // Use the most recent usable topic unless a new one was requested.
+  async deliverTarget({ chatId, member, text, from, fresh = false }) {
     const fail = code => Object.assign(new Error(code), { code });
     const group = this.registry.get(chatId);
     if (!group) throw fail('no_group');
     const owner = member === null ? null : (group.members ?? []).find(item => item?.key === member);
     if (member !== null && !owner) throw fail('no_member');
-    const recent = this.recentMemberTopic(chatId, member);
+    const recent = fresh === true ? null : this.recentMemberTopic(chatId, member);
     if (recent) return recent.topicId;
     return this.createDeliverTopic({ chatId, member: owner, group, text, from });
   }
@@ -138,7 +134,8 @@ export class Bridge {
   recentMemberTopic(chatId, member) {
     let best = null, at = -Infinity;
     for (const binding of this.store.list()) {
-      if (binding.chatId !== chatId || binding.frozen || (binding.member ?? null) !== member) continue;
+      if (binding.chatId !== chatId || binding.frozen || (binding.needs_check && binding.queuedInputs?.length) ||
+          (binding.member ?? null) !== member) continue;
       const when = binding.lastInputAt ?? binding.topicRoot?.createdAt ?? 0;
       if (when >= at) { at = when; best = binding; }
     }
