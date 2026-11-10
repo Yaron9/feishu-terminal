@@ -25,6 +25,25 @@ test('Feishu creates hc topic, sends exactly once, preserves ambiguous claims/ra
   assert.equal(h.hc.calls.filter(c => c.method === 'terminal.kill').length, 1);
 });
 
+test('startup settle rejection retries a queued first message through the real hc client', async t => {
+  const h = await coreHarness(t), get = h.bridge.registry.get.bind(h.bridge.registry);
+  h.bridge.registry.get = id => { const group = get(id); return group && { ...group, cli: 'codex' }; };
+  h.hc.onRun(terminal => { terminal.reported = true; terminal.status = { app: 'codex', state: 'idle' }; });
+  h.hc.fail('terminal.send', 'unavailable', { message: 't1 is still starting: its output has not settled',
+    hint: 'nothing was typed; check hc read t1, then retry' });
+  await h.bridge.handle(message('synthetic prompt', 'startup-root'));
+  let binding = h.store.binding('oc_test', 'startup-root');
+  assert.equal(binding.needs_check, false);
+  assert.equal(binding.queuedInputs[0]?.retries, 1);
+  assert.equal(binding.sentInputs.length, 0);
+  assert.equal(h.hc.calls.filter(call => call.method === 'terminal.send').length, 1);
+  await h.poll();
+  binding = h.store.binding('oc_test', 'startup-root');
+  assert.equal(binding.queuedInputs.length, 0);
+  assert.equal(binding.needs_check, false);
+  assert.equal(h.hc.calls.filter(call => call.method === 'terminal.send').length, 2);
+});
+
 test('hc menus, transcript turns/background tasks and live topic titles share existing cards', async t => {
   const h = await coreHarness(t);
   const term = h.hc.create({ title: 'Core title', foreground: { pid: 202, name: 'claude', cwd: '/tmp/project', argv: ['claude'] }, output: model });

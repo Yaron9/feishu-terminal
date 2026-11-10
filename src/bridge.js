@@ -170,6 +170,38 @@ export class Bridge {
     }
     return items.sort((a, b) => (b.lastInputAt ?? 0) - (a.lastInputAt ?? 0));
   }
+  // An ambiguous delivery is never replayed without an explicit choice.
+  async resolveQueuedInput(binding, decision) {
+    const item = binding.queuedInputs?.[0];
+    if (!binding.needs_check || !item) {
+      await this.feishu.reply(binding.topicId, '当前没有等待确认的队首消息。'); return;
+    }
+    if (binding.wakePending || binding.frozen) {
+      await this.feishu.reply(binding.topicId, '终端尚未就绪，队首消息仍保留；请先检查终端。'); return;
+    }
+    if (decision === 'retry-new' && (!binding.dormant || binding.sessionId || !CLI_TABLE.some(row => row.cli === binding.cli))) {
+      await this.feishu.reply(binding.topicId, '当前不能新建会话重试，队首消息仍保留。'); return;
+    }
+    if (decision === 'retry' && binding.dormant && !binding.sessionId && !binding.freshLaunch && !binding.sessionReplay) {
+      await this.feishu.reply(binding.topicId, '原终端已结束且没有可靠的会话编号。确认要新建会话并重试，请发送 /t retry-new；否则可用 /t skip 放弃队首。'); return;
+    }
+    const changed = await this.store.transaction(data => {
+      const current = data.bindings.find(b => b.chatId === binding.chatId && b.topicId === binding.topicId);
+      if (!this.sameGeneration(binding, current) || !current.needs_check || current.queuedInputs?.[0]?.id !== item.id) return false;
+      current.queuedInputs = decision === 'skip' ? current.queuedInputs.slice(1) :
+        [{ ...current.queuedInputs[0], retries: 0, retryAt: 0 }, ...current.queuedInputs.slice(1)];
+      if (decision === 'retry-new') current.freshLaunch = true;
+      current.needs_check = false; current.queueNotice = null; return true;
+    });
+    if (!changed) return;
+    await this.feishu.reply(binding.topicId, decision === 'skip' ? '已跳过队首消息，继续处理后续消息。' :
+      decision === 'retry-new' ? '已确认新建会话并重试队首消息。' : '已确认重试队首消息。');
+    const current = this.store.binding(binding.chatId, binding.topicId);
+    if (current?.queuedInputs?.length) {
+      if (current.dormant || current.wakePending) await this.wake.ensure(current);
+      else await this.wake.drain(current);
+    }
+  }
   // Wake a dormant topic exactly as a Feishu message would — its own session is
   // resumed by the wake path — but queue nothing and post no wake card, then
   // return the live pane for `hc attach`. A live topic is returned untouched so
@@ -291,6 +323,7 @@ export class Bridge {
   }
   async start({ timers = true } = {}) {
     this.starting = true;
+    await this.wake.recoverClaims();
     await this.scanSessions();
     await this.tree.tick();
     for (const b of this.store.list()) {
@@ -449,11 +482,21 @@ export class Bridge {
         await this.feishu.reply(binding.topicId, action.kill ? '终端已关闭，话题已停止同步。' : '话题已停止同步，终端仍在 VPS 上运行。');
         return;
       }
-      if (binding && ['input', 'raw', 'keys', 'screen', 'ok'].includes(action.type)) {
+      if (binding && ['input', 'raw', 'keys', 'screen', 'ok', 'retry', 'retry-new', 'skip'].includes(action.type)) {
         try { await this.verify(binding); }
         catch (error) { if (error.code !== 'binding_dormant') throw error; }
         binding = this.store.binding(binding.chatId, binding.topicId);
-        if (binding.dormant || binding.wakePending || binding.queuedInputs?.length) {
+        if (['retry', 'retry-new', 'skip'].includes(action.type)) {
+          await this.resolveQueuedInput(binding, action.type); return;
+        }
+        if (action.type === 'ok' && binding.needs_check && binding.queuedInputs?.length) {
+          await this.feishu.reply(binding.topicId, '请先检查终端；确认队首未送达后发送 /t retry，已送达或要放弃队首时发送 /t skip。'); return;
+        }
+        const clearLine = binding.needs_check && action.type === 'keys' && action.keys.length === 1 && action.keys[0] === 'ctrl+u';
+        if (binding.needs_check && binding.queuedInputs?.length && action.type === 'keys' && !clearLine) {
+          await this.feishu.reply(binding.topicId, '消息等待确认；请先检查终端，再选择 /t retry 或 /t skip。'); return;
+        }
+        if (binding.dormant || binding.wakePending || (binding.queuedInputs?.length && !['screen', 'ok'].includes(action.type) && !clearLine)) {
           await this.wake.route(binding, action); return;
         }
       }
@@ -1218,7 +1261,7 @@ export class Bridge {
       return pending.card.header.title.content;
     }, `card:${binding.topicId}`);
   }
-  async input(binding, text, staged = false, firstInput = false, claim = null) {
+  async input(binding, text, staged = false, firstInput = false, claim = null, onBlocked = null) {
     this.reap.input(binding.topicId);
     await this.verify(binding);
     if (this.store.binding(binding.chatId, binding.topicId).needs_check && !staged) throw Object.assign(new Error('Inspect input'), { code: 'needs_check' });
@@ -1260,12 +1303,14 @@ export class Bridge {
       await this.backend.sendText(binding.paneId, text, { submit: true, beforeSubmit: () => this.verify(binding) });
       await this.updateGeneration(binding, { needs_check: false });
     } catch (error) {
-      if (error.code === 'connection_error') error.inputId = inputId;
+      if (['connection_error', 'connection_closed', 'timeout'].includes(error.code)) error.inputId = inputId;
       if (!['agent_blocked', 'blocked'].includes(error.code)) throw error;
-      await this.updateGeneration(binding, { needs_check: false });
-      await this.store.transaction(data => {
+      if (onBlocked) await onBlocked(inputId);
+      else await this.store.transaction(data => {
         const b = data.bindings.find(b => b.chatId === binding.chatId && b.topicId === binding.topicId);
-        if (this.sameGeneration(binding, b)) b.sentInputs = (b.sentInputs ?? []).filter(item => item.id !== inputId);
+        if (!this.sameGeneration(binding, b)) return;
+        b.needs_check = false;
+        b.sentInputs = (b.sentInputs ?? []).filter(item => item.id !== inputId);
       });
       this.status(state, 'blocked', agent?.agent); state.dirty = true;
       await this.refresh(binding, true, true); return false;

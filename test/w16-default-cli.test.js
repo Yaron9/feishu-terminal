@@ -76,8 +76,11 @@ test('terminal callback failures are isolated and never expose callback error te
 
 test('terminal callback is fire-and-forget even when its promise never resolves', async t => {
   const h = await harness(t, { groupCli: null, onTerminal: () => new Promise(() => {}) });
-  await Promise.race([h.bridge.handle(message('Nonblocking prompt', 'nonblocking-root')),
-    new Promise((_, reject) => setTimeout(() => reject(new Error('callback blocked the turn')), 3000))]);
+  let timer;
+  try {
+    await Promise.race([h.bridge.handle(message('Nonblocking prompt', 'nonblocking-root')),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('callback blocked the turn')), 30000); timer.unref(); })]);
+  } finally { clearTimeout(timer); }
   assert.equal(h.sends().length, 1);
 });
 

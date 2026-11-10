@@ -102,6 +102,13 @@ export class Wake {
         (current.queuedInputs ??= []).push({ id: randomUUID(), ...action });
       });
     }
+    const current = b.store.binding(binding.chatId, binding.topicId);
+    if (current?.needs_check && current.queuedInputs?.length) {
+      await this.notifyPaused(current);
+      if (['input', 'raw', 'keys'].includes(action.type))
+        await b.feishu.reply(binding.topicId, '新消息已排队，等待处理此前未确认的队首消息。');
+      return;
+    }
     await this.ensure(binding);
   }
   async ensure(binding, { wait = true, card = true } = {}) {
@@ -254,33 +261,116 @@ export class Wake {
     await b.verify(moved); b.resubscribe();
     await this.drain(moved);
   }
+  // Restore a durable claim left by a process crash, but never replay it
+  // automatically: the terminal may have received the input before the crash.
+  async recoverClaims() {
+    const b = this.bridge;
+    for (const binding of b.store.list()) if (binding.queuedClaim && b.registry.get(binding.chatId)) await this.recoverClaim(binding);
+  }
+  async recoverClaim(binding) {
+    const b = this.bridge, item = binding.queuedClaim;
+    if (!item || !b.registry.get(binding.chatId)) return;
+    await b.store.transaction(data => {
+      const current = data.bindings.find(x => x.chatId === binding.chatId && x.topicId === binding.topicId);
+      if (!b.sameGeneration(binding, current) || current.queuedClaim?.id !== item.id) return;
+      if (!current.queuedInputs?.some(queued => queued.id === item.id))
+        current.queuedInputs = [item, ...(current.queuedInputs ?? [])];
+      current.queuedClaim = null; current.needs_check = true; current.queueNotice = null;
+    });
+  }
+  // Durable, idempotent notice also repairs older paused queues after restart.
+  // Never infer delivery from a timeout or retry an ambiguous input silently.
+  async notifyPaused(binding) {
+    const b = this.bridge;
+    let current = b.store.binding(binding.chatId, binding.topicId);
+    const item = current?.queuedInputs?.[0];
+    if (!item || !current.needs_check) return;
+    let notice = current.queueNotice;
+    if (!notice || notice.itemId !== item.id) {
+      notice = { itemId: item.id, uuid: randomUUID(), sent: false, retryAt: 0, kind: 'legacy' };
+      const saved = await b.updateGeneration(binding, { queueNotice: notice });
+      if (!saved) return;
+    }
+    if (notice.sent || b.now() < (notice.retryAt ?? 0)) return;
+    try {
+      const reason = notice.kind === 'exhausted' ? '消息发送失败，已保留。重试次数已用完。' :
+        notice.kind === 'ambiguous' ? '消息是否送达无法确认，已保留并暂停重试。' :
+          '先前消息是否送达无法确认，队列已暂停；队首不一定是那条消息。';
+      const inspect = current.dormant ? '原终端已结束，请先核实消息是否已经送达。' : '请先发送 /t screen 检查终端。';
+      await b.feishu.reply(binding.topicId, reason + inspect +
+        '确认队首未送达后发送 /t retry 重试，确认已送达或要放弃队首时发送 /t skip。原终端已结束且会话编号未知时，确认新建会话可用 /t retry-new。',
+        'text', notice.uuid);
+    } catch (error) {
+      b.reportFailure?.('queue_notice_failed', error);
+      await b.store.transaction(data => {
+        const target = data.bindings.find(x => x.chatId === binding.chatId && x.topicId === binding.topicId);
+        if (b.sameGeneration(binding, target) && target.queueNotice?.uuid === notice.uuid)
+          target.queueNotice.retryAt = b.now() + 5000;
+      });
+      return;
+    }
+    await b.store.transaction(data => {
+      const target = data.bindings.find(x => x.chatId === binding.chatId && x.topicId === binding.topicId);
+      if (b.sameGeneration(binding, target) && target.queueNotice?.uuid === notice.uuid) target.queueNotice.sent = true;
+    });
+  }
   async drain(binding) {
     const b = this.bridge;
     for (;;) {
       binding = b.store.binding(binding.chatId, binding.topicId);
       const item = binding?.queuedInputs?.[0];
-      if (!item || binding.dormant || binding.frozen || binding.wakePending || binding.needs_check) return;
+      if (!item || binding.queuedClaim || binding.dormant || binding.frozen || binding.wakePending || binding.needs_check) return;
       if (item.retryAt && b.now() < item.retryAt) return;
       await b.verify(binding);
       // Claim immediately before the input send. An uncertain delivery uses
       // needs_check and is never replayed after a crash or a second event.
+      let claimedHere = false, blockedRestored = false;
       const claim = async () => {
         const claimed = await b.store.transaction(data => {
           const current = data.bindings.find(x => x.chatId === binding.chatId && x.topicId === binding.topicId);
           if (!b.sameGeneration(binding, current) || current.needs_check || current.queuedInputs?.[0]?.id !== item.id) return false;
-          current.queuedInputs = current.queuedInputs.slice(1); current.needs_check = true; return true;
+          current.queuedInputs = current.queuedInputs.slice(1); current.queuedClaim = item; current.needs_check = true; return true;
         });
         if (!claimed) throw Object.assign(new Error('Queued input changed'), { code: 'binding_changed' });
+        claimedHere = true;
+      };
+      // A blocked response proves no input was sent. Restore the item and
+      // clear its claim in the same durable transaction, before rendering.
+      const restoreBlocked = async inputId => {
+        if (blockedRestored || !claimedHere) return;
+        blockedRestored = await b.store.transaction(data => {
+          const current = data.bindings.find(x => x.chatId === binding.chatId && x.topicId === binding.topicId);
+          if (!b.sameGeneration(binding, current)) return false;
+          if (!current.queuedInputs?.some(queued => queued.id === item.id))
+            current.queuedInputs = [item, ...(current.queuedInputs ?? [])];
+          current.needs_check = false; current.queuedClaim = null;
+          if (inputId) current.sentInputs = (current.sentInputs ?? []).filter(input => input.id !== inputId);
+          return true;
+        });
       };
       try { if (item.type === 'input') {
-        if (await b.input(binding, item.text, true, false, claim) === false) {
-          const current = b.store.binding(binding.chatId, binding.topicId);
-          await b.updateGeneration(binding, { queuedInputs: [item, ...(current.queuedInputs ?? [])] });
-          return;
+        if (await b.input(binding, item.text, true, false, claim, restoreBlocked) === false) {
+          await restoreBlocked(); return;
         }
       } else { await claim(); await b.writeInput(binding, item.type === 'raw' ? 'text' : 'keys', item.type === 'raw' ? { text: item.text } : { keys: item.keys }, false, true); }
       } catch (error) {
-        if (error.code !== 'connection_error') throw error;
+        if (!['connection_error', 'connection_closed', 'timeout'].includes(error.code)) {
+          // Once claimed, any unexpected failure may follow a successful write.
+          // Preserve it for explicit inspection instead of losing it silently.
+          if (claimedHere) {
+            const saved = await b.store.transaction(data => {
+              const current = data.bindings.find(x => x.chatId === binding.chatId && x.topicId === binding.topicId);
+              if (!b.sameGeneration(binding, current) || current.queuedClaim?.id !== item.id) return false;
+              if (!current.queuedInputs?.some(queued => queued.id === item.id))
+                current.queuedInputs = [item, ...(current.queuedInputs ?? [])];
+              current.queuedClaim = null; current.needs_check = true;
+              current.queueNotice = { itemId: item.id, uuid: randomUUID(), sent: false, retryAt: 0, kind: 'ambiguous' };
+              return true;
+            });
+            if (saved) await this.notifyPaused(binding);
+          }
+          throw error;
+        }
         const current = b.store.binding(binding.chatId, binding.topicId);
         if (!b.sameGeneration(binding, current) || current.queuedInputs?.some(queued => queued.id === item.id)) throw error;
         const retries = (item.retries ?? 0) + 1, retry = error.notDispatched === true && retries < 3;
@@ -288,14 +378,20 @@ export class Wake {
           const target = data.bindings.find(x => x.chatId === binding.chatId && x.topicId === binding.topicId);
           if (!b.sameGeneration(binding, target)) return;
           target.queuedInputs = [{ ...item, retries, retryAt: b.now() + retries * 1000 }, ...(target.queuedInputs ?? [])];
-          target.needs_check = !retry;
+          target.queuedClaim = null; target.needs_check = !retry;
+          if (!retry) target.queueNotice = { itemId: item.id, uuid: randomUUID(), sent: false, retryAt: 0,
+            kind: error.notDispatched ? 'exhausted' : 'ambiguous' };
           if (error.notDispatched) target.sentInputs = (target.sentInputs ?? []).filter(input => input.id !== error.inputId);
         });
-        if (!retry) await b.feishu.reply(binding.topicId, error.notDispatched ?
-          '消息发送失败，已保留。重试次数已用完，请检查连接后处理。' :
-          '连接中断，消息是否送达无法确认，已保留并暂停重试。请检查终端后处理。');
+        if (!retry) await this.notifyPaused(binding);
         return;
       }
+      // A crash before this durable acknowledgement leaves the claim for
+      // conservative recovery, even if the input might already have arrived.
+      await b.store.transaction(data => {
+        const current = data.bindings.find(x => x.chatId === binding.chatId && x.topicId === binding.topicId);
+        if (b.sameGeneration(binding, current) && current.queuedClaim?.id === item.id) current.queuedClaim = null;
+      });
     }
   }
   async screen(binding) {
@@ -335,6 +431,14 @@ export class Wake {
   async tick(binding) {
     const b = this.bridge;
     if (!binding) return;
+    if (binding.queuedClaim) {
+      const key = binding.sessionId ?? `topic:${binding.topicId}`;
+      if (this.sessions.has(key)) return;
+      await this.recoverClaim(binding);
+      binding = b.store.binding(binding.chatId, binding.topicId);
+      if (!binding) return;
+    }
+    if (binding.needs_check && binding.queuedInputs?.length) { await this.notifyPaused(binding); return; }
     if (binding.wakePending || (binding.dormant && binding.queuedInputs?.length)) await this.ensure(binding, { wait: false });
     else if (!binding.dormant && binding.queuedInputs?.length) await this.drain(binding);
   }

@@ -71,6 +71,23 @@ test('hc quiet delay and started:false acknowledge once; lost responses are not 
   assert.equal(fake.calls.filter(c => c.method === 'terminal.send').length, 2);
 });
 
+test('hc startup settle rejection is safely retryable; other unavailable errors remain ambiguous', async t => {
+  const fake = await fakeHc(); fake.create();
+  const b = new HcBackend(new HcClient({ endpoint: fake.endpoint, timeoutMs: 300 }));
+  t.after(async () => { b.dispose(); await fake.close(); });
+  const startup = { message: 't1 is still starting: its output has not settled',
+    hint: 'nothing was typed; check hc read t1, then retry' };
+  fake.fail('terminal.send', 'unavailable', startup);
+  await assert.rejects(b.sendText('hc:t1', 'fixture', { submit: true }),
+    error => error.code === 'connection_error' && error.notDispatched === true);
+  fake.fail('terminal.send', 'unavailable', { ...startup, hint: 'unknown outcome' });
+  await assert.rejects(b.sendText('hc:t1', 'fixture', { submit: true }),
+    error => error.code === 'connection_error' && error.notDispatched !== true);
+  fake.fail('terminal.keys', 'unavailable', startup);
+  await assert.rejects(b.sendKeys('hc:t1', ['enter']),
+    error => error.code === 'connection_error' && error.notDispatched !== true);
+});
+
 test('hc isolates a dropped send from concurrent create and remains usable', async t => {
   const fake = await fakeHc(); fake.create(); fake.drop('terminal.send');
   const b = new HcBackend(new HcClient({ endpoint: fake.endpoint, timeoutMs: 300 }));

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 // JSON-RPC generation 1. Keep the real terminal/status objects, not pane RPCs.
 export async function fakeHc() {
   const calls = [], terminals = new Map(), sockets = new Set(), subscribers = new Set(), raw = [];
-  let sequence = 0, dropped, failed, delay = 0, started = null, coreId = 'core-fixture';
+  let sequence = 0, dropped, failed, delay = 0, started = null, coreId = 'core-fixture', onRun = () => {};
   const methods = ['hello', 'terminal.list', 'terminal.get', 'terminal.read', 'terminal.send', 'terminal.keys', 'terminal.run', 'terminal.kill', 'terminal.rm', 'terminal.attach', 'events.subscribe', 'server.status'];
   const create = (props = {}) => {
     const address = `t${++sequence}`;
@@ -30,11 +30,11 @@ export async function fakeHc() {
       assert.ok(methods.includes(method), method);
       if (method !== 'hello') assert.ok(negotiated, 'hello on every connection');
       if (dropped === method) { dropped = null; socket.destroy(); return; }
-      const respond = (result, error) => {
-        const m = { jsonrpc: '2.0', id, ...(error ? { error: { code: -32000, message: 'upstream detail', data: { kind: error } } } : { result }) };
+      const respond = (result, error, details = {}) => {
+        const m = { jsonrpc: '2.0', id, ...(error ? { error: { code: -32000, message: details.message ?? 'upstream detail', data: { kind: error, ...(details.hint ? { hint: details.hint } : {}) } } } : { result }) };
         socket.write(framed ? frame(0, 0, Buffer.from(JSON.stringify(m))) : JSON.stringify(m) + '\n');
       };
-      if (failed?.method === method) { respond(null, failed.code); failed = null; return; }
+      if (failed?.method === method) { respond(null, failed.code, failed.details); failed = null; return; }
       const t = terminals.get(p.terminal);
       if (method.startsWith('terminal.') && method !== 'terminal.list' && method !== 'terminal.run' && !t) { respond(null, 'not_found'); return; }
       switch (method) {
@@ -44,7 +44,7 @@ export async function fakeHc() {
           framed = Boolean(p.framed); break;
         case 'terminal.list': respond({ terminals: [...terminals.values()], hidden_finished: 0, machines: [] }); break;
         case 'terminal.get': respond(t); break;
-        case 'terminal.run': { const created = create({ cwd: p.cwd, labels: p.labels, ...(p.line ? { argv: ['sh', '-c', p.line] } : {}) }); respond(created); break; }
+        case 'terminal.run': { const created = create({ cwd: p.cwd, labels: p.labels, ...(p.line ? { argv: ['sh', '-c', p.line] } : {}) }); onRun(created); respond(created); break; }
         case 'terminal.read':
           assert.deepEqual(Object.keys(p).sort(), ['lines', 'terminal']);
           assert.equal(p.lines, 0, 'never request stitching/history');
@@ -87,8 +87,8 @@ export async function fakeHc() {
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   return { calls, terminals, create, raw, subscribers, endpoint: { host: '127.0.0.1', port: server.address().port },
     emit(address) { for (const s of subscribers) s.write(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { seq: 2, type: 'title', terminal: address, data: {} } }) + '\n'); },
-    drop(method) { dropped = method; }, fail(method, code) { failed = { method, code }; },
-    delay(ms) { delay = ms; }, started(value) { started = value; }, coreId(value) { coreId = value; },
+    drop(method) { dropped = method; }, fail(method, code, details) { failed = { method, code, details }; },
+    delay(ms) { delay = ms; }, started(value) { started = value; }, coreId(value) { coreId = value; }, onRun(fn) { onRun = fn; },
     async close() { for (const socket of sockets) socket.destroy(); await new Promise(r => server.close(r)); },
   };
 }

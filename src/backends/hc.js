@@ -10,7 +10,15 @@ import { yesNoPrompt } from '../render.js';
 import { lookupCli } from '../cli-table.js';
 
 const required = ['terminal.list', 'terminal.get', 'terminal.read', 'terminal.send', 'terminal.keys', 'terminal.run', 'terminal.kill', 'events.subscribe', 'server.status'];
-const rpcError = e => new HerdrError(e.data?.kind === 'unavailable' ? 'connection_error' : e.data?.kind ?? 'hc_error');
+// hc 0.1.19 rejects an unsettled startup before writing any input. Other
+// unavailable responses may happen after a write and remain ambiguous.
+const rpcError = (e, method) => {
+  const error = new HerdrError(e.data?.kind === 'unavailable' ? 'connection_error' : e.data?.kind ?? 'hc_error');
+  const startup = /^((?:t[0-9a-z]+)) is still starting: its output has not settled$/.exec(e.message ?? '');
+  if (method === 'terminal.send' && e.data?.kind === 'unavailable' && startup &&
+      e.data.hint === `nothing was typed; check hc read ${startup[1]}, then retry`) error.notDispatched = true;
+  return error;
+};
 const checkHello = h => {
   if (h?.generation !== 1 || !h.core?.id || !required.every(m => h.methods?.includes(m)) || !h.features?.includes('events'))
     throw new HerdrError('hc_incompatible');
@@ -53,7 +61,7 @@ export class HcClient extends HerdrClient {
       const send = (id, method, params) => socket.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
       const socket = this.socket(message => {
         if (![id, helloId].includes(message.id)) return;
-        if (message.error) { finish(rpcError(message.error)); return; }
+        if (message.error) { finish(rpcError(message.error, method)); return; }
         if (message.id === helloId) {
           try { onHello(checkHello(message.result)); dispatched = true; send(id, method, params); } catch (error) { finish(error); }
         } else if ('result' in message) finish(null, message.result);

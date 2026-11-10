@@ -261,7 +261,8 @@ test('queued input is not replayed after an ambiguous send', async t => {
   h.backend.sendText = async (...args) => { await send(...args); throw Object.assign(new Error('lost'), { code: 'connection_closed' }); };
   await h.send(); assert.equal(h.sends().length, 1); assert.equal(h.binding().needs_check, true);
   h.advance(); await h.bridge.tick(); assert.equal(h.sends().length, 1);
-  assert.equal(JSON.parse(await readFile(h.store.file, 'utf8')).bindings[0].queuedInputs.length, 0);
+  assert.equal(JSON.parse(await readFile(h.store.file, 'utf8')).bindings[0].queuedInputs.length, 1);
+  assert.match(JSON.stringify(h.feishu.calls), /消息是否送达无法确认/);
 });
 
 test('connection errors retain input and only retry requests known not to have been dispatched', async t => {
@@ -279,6 +280,62 @@ test('connection errors retain input and only retry requests known not to have b
   assert.equal(h.sends().length, 1);
 });
 
+test('clear-line keys stay behind a safely retryable queued message', async t => {
+  const h = await harness(t); await h.dormant(); h.onRun = terminal => h.ready(terminal);
+  const send = h.backend.sendText.bind(h.backend); let attempts = 0;
+  h.backend.sendText = async (...args) => {
+    if (++attempts === 1) throw Object.assign(new Error('startup'), { code: 'connection_error', notDispatched: true });
+    return send(...args);
+  };
+  await h.send('first queued message');
+  await h.send('/t k ctrl+u', 'queue-clear');
+  assert.equal(h.binding().queuedInputs.length, 2);
+  assert.equal(h.calls.filter(call => call.method === 'terminal.keys').length, 0);
+  h.advance(2000); await h.bridge.tick();
+  assert.equal(h.binding().queuedInputs.length, 0);
+  assert.deepEqual(h.calls.filter(call => ['terminal.send', 'terminal.keys'].includes(call.method)).map(call => call.method),
+    ['terminal.send', 'terminal.keys']);
+});
+
+test('known-undispatched failure followed by blocked input restores the claim and later delivers once', async t => {
+  const h = await harness(t); await h.dormant(); h.onRun = term => h.ready(term);
+  const send = h.backend.sendText.bind(h.backend); let attempts = 0;
+  h.backend.sendText = async (...args) => {
+    attempts++;
+    if (attempts === 1) throw Object.assign(new Error('startup'), { code: 'connection_error', notDispatched: true });
+    if (attempts === 2) throw Object.assign(new Error('blocked'), { code: 'blocked' });
+    return send(...args);
+  };
+  await h.send('retry and unblock');
+  assert.equal(h.binding().queuedInputs[0]?.retries, 1);
+  assert.equal(h.binding().needs_check, false);
+  h.advance(2000); await h.bridge.tick();
+  assert.equal(attempts, 2);
+  assert.equal(h.binding().queuedInputs[0]?.text, 'retry and unblock');
+  assert.equal(h.binding().needs_check, false);
+  h.advance(2000); await h.bridge.tick();
+  assert.equal(attempts, 3);
+  assert.equal(h.binding().queuedInputs.length, 0);
+  assert.deepEqual(h.sends().map(call => call.params.text), ['retry and unblock']);
+});
+
+test('blocked input is durably restored before a failing card refresh', async t => {
+  const h = await harness(t); await h.dormant(); h.onRun = terminal => h.ready(terminal);
+  const send = h.backend.sendText.bind(h.backend), refresh = h.bridge.refresh.bind(h.bridge); let blocked = true;
+  h.backend.sendText = async (...args) => {
+    if (blocked) throw Object.assign(new Error('blocked'), { code: 'blocked' });
+    return send(...args);
+  };
+  h.bridge.refresh = async () => { throw Object.assign(new Error('transport down'), { code: 'fixture_offline' }); };
+  await h.send('keep after blocked');
+  const persisted = (await new Store(h.store.file).load()).list()[0];
+  assert.equal(persisted.needs_check, false);
+  assert.equal(persisted.queuedInputs[0]?.text, 'keep after blocked');
+  blocked = false; h.bridge.refresh = refresh;
+  h.advance(); await h.bridge.tick();
+  assert.deepEqual(h.sends().map(call => call.params.text), ['keep after blocked']);
+});
+
 test('ambiguous connection error retains the input and tells the user', async t => {
   const h = await harness(t); await h.dormant(); h.onRun = term => h.ready(term);
   h.backend.sendText = async () => { throw Object.assign(new Error('lost'), { code: 'connection_error' }); };
@@ -286,6 +343,151 @@ test('ambiguous connection error retains the input and tells the user', async t 
   assert.equal(h.binding().queuedInputs[0].text, 'uncertain');
   assert.equal(h.binding().needs_check, true);
   assert.match(JSON.stringify(h.feishu.calls), /消息是否送达无法确认/);
+});
+
+test('unexpected failure after a durable claim retains input and notifies without replay', async t => {
+  const h = await harness(t); await h.dormant(); h.onRun = terminal => h.ready(terminal);
+  h.backend.sendText = async () => { throw Object.assign(new Error('private failure'), { code: 'unexpected_failure' }); };
+  await h.send('possibly sent');
+  const persisted = (await new Store(h.store.file).load()).list()[0];
+  assert.equal(persisted.needs_check, true);
+  assert.equal(persisted.queuedClaim, null);
+  assert.equal(persisted.queuedInputs[0]?.text, 'possibly sent');
+  assert.match(JSON.stringify(h.feishu.calls), /消息是否送达无法确认/);
+  h.advance(); await h.bridge.tick();
+  assert.equal(h.sends().length, 0);
+});
+
+test('legacy paused queue tells the user and requires an explicit retry after inspection', async t => {
+  const h = await harness(t), topic = h.binding().topicId;
+  await h.store.update('oc_test', topic, { needs_check: true,
+    queuedInputs: [{ id: 'legacy-item', type: 'input', text: 'retained message', retries: 1, retryAt: 0 }] });
+  h.advance(); await h.bridge.tick();
+  assert.equal(h.binding().needs_check, true);
+  assert.equal(h.sends().length, 0);
+  assert.match(JSON.stringify(h.feishu.calls), /消息是否送达无法确认/);
+  assert.match(JSON.stringify(h.feishu.calls), /\/t retry/);
+  const notices = () => h.feishu.calls.filter(c => c.type === 'reply' && String(c.content).includes('消息是否送达无法确认'));
+  assert.equal(notices().length, 1);
+  h.advance(); await h.bridge.tick(); assert.equal(notices().length, 1);
+  await h.send('/t screen', 'inspect-screen');
+  assert.equal(h.binding().needs_check, true);
+  await h.send('/t ok', 'old-confirm');
+  assert.equal(h.binding().needs_check, true);
+  assert.equal(h.sends().length, 0);
+  await h.send('/t k ctrl+u', 'clear-partial');
+  assert.equal(h.binding().needs_check, true);
+  assert.equal(h.binding().queuedInputs.length, 1);
+  assert.deepEqual(h.calls.filter(call => call.method === 'terminal.keys').at(-1)?.params.keys, ['ctrl+u']);
+  await h.send('/t retry', 'confirmed-retry');
+  assert.equal(h.binding().needs_check, false);
+  assert.equal(h.binding().queuedInputs.length, 0);
+  assert.deepEqual(h.sends().map(call => call.params.text), ['retained message']);
+});
+
+test('startup restores an interrupted durable claim without replaying it', async t => {
+  for (const needsCheck of [true, false]) {
+    const h = await harness(t), topic = h.binding().topicId;
+    await h.store.update('oc_test', topic, { needs_check: needsCheck,
+      queuedClaim: { id: 'interrupted', type: 'input', text: 'possibly delivered' },
+      queuedInputs: [{ id: 'later', type: 'input', text: 'later input' }] });
+    await h.bridge.start({ timers: false });
+    assert.equal(h.binding().needs_check, true);
+    assert.equal(h.binding().queuedClaim, null);
+    assert.deepEqual(h.binding().queuedInputs.map(item => item.id), ['interrupted', 'later']);
+    assert.equal(h.sends().length, 0);
+    assert.match(JSON.stringify(h.feishu.calls), /消息是否送达无法确认/);
+    await h.send('/t skip', `skip-${needsCheck}`);
+    assert.deepEqual(h.sends().map(call => call.params.text), ['later input']);
+  }
+});
+
+test('tick recovers an abandoned claim but never interrupts an active wake', async t => {
+  const h = await harness(t), topic = h.binding().topicId;
+  await h.store.update('oc_test', topic, { needs_check: true,
+    queuedClaim: { id: 'abandoned', type: 'input', text: 'possibly sent' }, queuedInputs: [] });
+  const key = h.binding().sessionId ?? `topic:${topic}`;
+  h.bridge.wake.sessions.set(key, Promise.resolve());
+  await h.bridge.wake.tick(h.binding());
+  assert.equal(h.binding().queuedClaim.id, 'abandoned');
+  assert.deepEqual(h.binding().queuedInputs, []);
+  h.bridge.wake.sessions.delete(key);
+  await h.bridge.wake.tick(h.binding());
+  assert.equal(h.binding().queuedClaim, null);
+  assert.equal(h.binding().queuedInputs[0].id, 'abandoned');
+  assert.equal(h.binding().needs_check, true);
+  assert.equal(h.sends().length, 0);
+  assert.match(JSON.stringify(h.feishu.calls), /消息是否送达无法确认/);
+});
+
+test('dormant topic without a session requires explicit fresh-session confirmation', async t => {
+  const h = await harness(t, { cli: 'codex', known: false }); await h.dormant();
+  const topic = h.binding().topicId;
+  await h.store.update('oc_test', topic, { sessionId: null, freshLaunch: null, needs_check: true,
+    queuedInputs: [{ id: 'legacy', type: 'input', text: 'retained first message', retries: 1, retryAt: 0 }] });
+  await h.send('/t retry', 'retry-needs-fresh');
+  assert.equal(h.binding().needs_check, true);
+  assert.equal(h.runs().length, 0);
+  assert.match(JSON.stringify(h.feishu.calls), /\/t retry-new/);
+  h.onRun = terminal => h.ready(terminal);
+  await h.send('/t retry-new', 'confirmed-fresh');
+  assert.equal(h.runs().length, 1);
+  assert.equal(h.binding().dormant, false);
+  assert.equal(h.binding().needs_check, false);
+  assert.deepEqual(h.binding().queuedInputs, []);
+  assert.deepEqual(h.sends().map(call => call.params.text), ['retained first message']);
+});
+
+test('dormant paused input retries the verified existing session when available', async t => {
+  const h = await harness(t); await h.dormant();
+  await h.store.update('oc_test', h.binding().topicId, { needs_check: true,
+    queuedInputs: [{ id: 'queued', type: 'input', text: 'resume verified session', retries: 1, retryAt: 0 }] });
+  h.onRun = terminal => h.ready(terminal);
+  await h.send('/t retry', 'retry-known');
+  assert.equal(h.runs()[0].params.line, 'pi --session same');
+  assert.equal(h.binding().dormant, false);
+  assert.deepEqual(h.sends().map(call => call.params.text), ['resume verified session']);
+});
+
+test('a dormant paused head can be skipped without starting a terminal', async t => {
+  const h = await harness(t, { cli: 'codex', known: false }); await h.dormant();
+  await h.store.update('oc_test', h.binding().topicId, { needs_check: true,
+    queuedInputs: [{ id: 'legacy', type: 'input', text: 'already handled' }] });
+  await h.send('/t skip', 'skip-dormant');
+  assert.equal(h.binding().needs_check, false);
+  assert.deepEqual(h.binding().queuedInputs, []);
+  assert.equal(h.runs().length, 0);
+});
+
+test('explicit skip discards only the paused head without replaying it', async t => {
+  const h = await harness(t), topic = h.binding().topicId;
+  await h.store.update('oc_test', topic, { needs_check: true,
+    queuedInputs: [{ id: 'already-sent', type: 'input', text: 'do not repeat', retries: 1, retryAt: 0 }] });
+  await h.send('/t skip', 'confirmed-skip');
+  assert.equal(h.binding().needs_check, false);
+  assert.equal(h.binding().queuedInputs.length, 0);
+  assert.equal(h.sends().length, 0);
+});
+
+test('failed pause notice is retained and retried with the same UUID', async t => {
+  const h = await harness(t), topic = h.binding().topicId, reply = h.feishu.reply.bind(h.feishu), uuids = [];
+  h.feishu.reply = async (id, content, type, uuid) => {
+    if (typeof content === 'string' && content.includes('消息是否送达无法确认')) {
+      uuids.push(uuid);
+      if (uuids.length === 1) throw Object.assign(new Error('private transport detail'), { code: 'offline' });
+    }
+    return reply(id, content, type, uuid);
+  };
+  await h.store.update('oc_test', topic, { needs_check: true,
+    queuedInputs: [{ id: 'legacy-notice', type: 'input', text: 'retained', retries: 1, retryAt: 0 }] });
+  h.advance(); await h.bridge.tick();
+  const pending = (await new Store(h.store.file).load()).list()[0].queueNotice;
+  assert.equal(pending.sent, false); assert.equal(uuids.length, 1);
+  h.advance(6000); await h.bridge.tick();
+  assert.equal(h.binding().queueNotice.sent, true);
+  assert.deepEqual(uuids, [pending.uuid, pending.uuid]);
+  assert.equal(h.sends().length, 0);
+  assert.ok(h.errors.includes('queue_notice_failed offline'));
 });
 
 test('connection retries stop after three attempts and retain the message', async t => {
