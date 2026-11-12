@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Feishu, FeishuWSClient, quietLogger, messageEvent, actionEvent } from '../src/feishu.js';
 import { eventually } from './helpers.js';
+import { Bridge } from '../src/bridge.js';
 
 test('own mention entities are removed at front, back and middle without changing unrelated whitespace or mentions', () => {
   const mentions = [{ key: '@_user_1', id: { open_id: 'ou_bot' } },
@@ -73,6 +74,23 @@ test('SDK API transport errors are sanitized and ambiguous sends are not retried
   const edge = new Feishu({ client: { im: { message: { create: async () => { count++; throw new Error('secret token typed input'); } } } }, ws: { close() {} } });
   await assert.rejects(edge.send('oc_a', 'text'), error => error.code === 'network_error' && !error.message.includes('secret'));
   assert.equal(count, 1);
+});
+
+test('rate-limit evidence records only safe status and a whitelisted reason', async () => {
+  const client = { im: { message: { patch: async () => { throw { response: { status: 400,
+    data: { code: 230429, msg: 'rate_limited' } } }; } } } };
+  const edge = new Feishu({ client, ws: { close() {} } });let error;
+  try { await edge.patch('fixture', {}); } catch (caught) { error = caught; }
+  assert.equal(error.code, '230429');assert.equal(error.httpStatus, 400);assert.equal(error.rateLimited, true);
+  const logs=[];Bridge.prototype.reportFailure.call({onError: value=>logs.push(value)}, 'card_failed', error);
+  assert.deepEqual(logs,['card_failed 230429 http=400 reason=rate_limit']);
+  const unsafe = { code:'230429', httpStatus:200, detail:'private message and secret' };
+  Bridge.prototype.reportFailure.call({onError: value=>logs.push(value)}, 'card_failed', unsafe);
+  assert.equal(logs[1],'card_failed 230429 http=200');assert.ok(!logs[1].includes('private'));
+  const apiEdge=new Feishu({client:{im:{message:{patch:async()=>({code:230429,msg:'rate_limited'})}}},ws:{close(){}}});
+  let apiError;try{await apiEdge.patch('fixture',{});}catch(caught){apiError=caught;}
+  Bridge.prototype.reportFailure.call({onError:value=>logs.push(value)},'card_failed',apiError);
+  assert.equal(logs[2],'card_failed 230429 source=api_response reason=rate_limit');
 });
 
 test('SDK HTTP errors preserve definite card failure codes for replacement', async () => {

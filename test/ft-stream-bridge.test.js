@@ -40,7 +40,7 @@ test('one hey after a completed turn never streams rewrapped old screen content'
   f.records.push({role:'user',text:'earlier question'},{role:'assistant',text:'OLD RESPONSE UNWRAPPED'});
   await f.poll();await f.poll(2500);await f.poll(2500);
   const prior=f.binding().streamTurns['single-prior']?.parts?.[0] ?? Object.values(f.binding().streamTurns??{}).at(-1)?.parts?.[0];
-  assert.ok(prior);assert.ok(f.binding().turn?.text?.includes('OLD RESPONSE'));
+  assert.ok(prior);assert.ok(f.binding().turn?.text?.includes('OLD RESPONSE'));assert.equal(f.binding().turn.settled,true);
   f.pane.visible='OLD RESPONSE UNWRAPPED\n❯';f.pane.agent_status='idle';
   await f.h.bridge.handle(message('hey','single-hey',topic));
   f.pane.visible='OLD RESPONSE\nUNWRAPPED\n❯ hey\nThinking…';f.pane.agent_status='working';

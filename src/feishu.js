@@ -10,10 +10,14 @@ import { messageEvent, actionEvent } from './events.js';
 export { messageEvent, actionEvent } from './events.js';
 
 export class FeishuError extends Error {
-  constructor(code, retryAfterMs = 1000, detail) {
+  constructor(code, retryAfterMs = 1000, detail, { httpStatus, apiResponse = false } = {}) {
     super('Feishu request failed'); this.code = String(code); this.retryAfterMs = retryAfterMs;
     // Keep generic errors sanitized; retirement explicitly logs this diagnostic.
     this.detail = detail;
+    if (Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599) this.httpStatus = httpStatus;
+    if (apiResponse) this.apiResponse = true;
+    if (typeof detail === 'string' && /^(?:rate[_ -]limited|request trigger frequency limit|this operation triggers the frequency limit)\.?$/i.test(detail.trim()))
+      this.rateLimited = true;
   }
 }
 
@@ -72,13 +76,13 @@ export class Feishu {
             this.nextSend = Date.now() + Math.max(1000 * 2 ** attempt, Math.min(30000, Number(error.response?.headers?.['retry-after'] || 0) * 1000));
             continue;
           }
-          throw new FeishuError(code ?? status ?? error.code ?? 'network_error', 1000, error.response?.data?.msg ?? error.message);
+          throw new FeishuError(code ?? status ?? error.code ?? 'network_error', 1000, error.response?.data?.msg ?? error.message, { httpStatus: status });
         }
         if (response.code && response.code !== 0) {
           if ([99991400, 230020].includes(response.code) && attempt < 4) {
             this.nextSend = Date.now() + 1000 * 2 ** attempt; continue;
           }
-          throw new FeishuError(response.code, 1000, response.msg);
+          throw new FeishuError(response.code, 1000, response.msg, { apiResponse: true });
         }
         return response.data;
       }

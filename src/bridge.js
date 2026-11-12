@@ -346,7 +346,9 @@ export class Bridge {
     const code = String(error?.code ?? '');
     const type = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'AggregateError']
       .find(name => name === error?.name) ?? 'unknown';
-    this.onError(`${operation} ${/^[a-zA-Z0-9_.-]{1,64}$/.test(code) ? code : type}`);
+    const evidence = [Number.isInteger(error?.httpStatus) && error.httpStatus >= 100 && error.httpStatus <= 599 ? `http=${error.httpStatus}` : null,
+      error?.apiResponse ? 'source=api_response' : null, error?.rateLimited ? 'reason=rate_limit' : null].filter(Boolean).join(' ');
+    this.onError(`${operation} ${/^[a-zA-Z0-9_.-]{1,64}$/.test(code) ? code : type}${evidence ? ` ${evidence}` : ''}`);
   }
   state(binding) {
     if (!this.runtime.has(binding.topicId)) this.runtime.set(binding.topicId, {
