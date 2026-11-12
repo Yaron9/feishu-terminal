@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { CLI_TABLE, lookupCli, sameCwd, instructionsArg, modelArgs } from './cli-table.js';
+import { CLI_TABLE, lookupCli, sameCwd, instructionsArg, modelArgs, shellQuote } from './cli-table.js';
+import { currentClaudeAccount } from './claude-account.js';
 import { screenCard } from './render.js';
 import { topicTitle } from './topics.js';
 import { terminalLabels } from './terminal-labels.js';
@@ -77,10 +78,13 @@ export class Wake {
           id = claim; source = 'probe';
         }
       }
-      if (changed || id !== item.sessionId || source !== item.sessionSource) {
+      const claudeAccount = facts.cli === 'claude' && facts.sessionVerified && facts.sessionId === id && Number.isSafeInteger(facts.claudeAccount)
+        ? facts.claudeAccount : item.claudeAccount;
+      if (changed || id !== item.sessionId || source !== item.sessionSource || claudeAccount !== item.claudeAccount) {
         // Preserve the engine association of a legacy model before a real CLI change.
         if (facts.cli && item.cli && facts.cli !== item.cli && item.model && item.modelCli == null) item.modelCli = item.cli;
-        Object.assign(item, { cli: observedCli, cwd: observedCwd, sessionId: id, sessionSource: source, sessionVerified: source === 'verified' });
+        Object.assign(item, { cli: observedCli, cwd: observedCwd, sessionId: id, sessionSource: source, sessionVerified: source === 'verified',
+          ...(claudeAccount ? { claudeAccount } : {}) });
         state.cardPending = state.forceTurnCard = true;
       }
     });
@@ -159,6 +163,13 @@ export class Wake {
     }
     return terminal;
   }
+  async warnDuplicate(binding, candidates) {
+    const b = this.bridge, state = b.state(binding);
+    const signature = candidates.map(p => `${p.pid}:${p.start}`).sort().join(',');
+    if (state.claudeDuplicateSignature === signature) return;
+    await b.feishu.reply(binding.topicId, '检测到多个 Claude 进程正在使用同一会话；为保护原终端，未自动结束或新建进程。请先检查并处理重复会话。');
+    state.claudeDuplicateSignature = signature;
+  }
   async run(snapshot, row, wait, card = true) {
     const b = this.bridge;
     let binding = b.store.binding(snapshot.chatId, snapshot.topicId);
@@ -178,11 +189,23 @@ export class Wake {
       const terminals = await b.backend.backends.get('hc')?.list();
       if (!terminals) throw Object.assign(new Error('hc unavailable'), { code: 'backend_unavailable' });
       if (candidates.length) {
-        if (candidates.length !== 1) return; // session-follow must reconcile duplicates first
+        if (candidates.length !== 1) {
+          if (row.cli === 'claude') await this.warnDuplicate(binding, candidates);
+          return; // never stop a user's session or launch another duplicate
+        }
         terminal = b.sessionFollow.terminal(candidates[0], terminals, b.backend);
         if (!terminal) return; // a session running outside hc must not be duplicated
         const owner = b.store.forPane(terminal.pane_id);
-        if (owner && owner.topicId !== binding.topicId) return;
+        if (owner && (owner.topicId !== binding.topicId || owner.chatId !== binding.chatId)) {
+          if (row.cli === 'claude') {
+            const state = b.state(binding);
+            if (!state.existingSessionNotice) {
+              await b.feishu.reply(binding.topicId, '该会话已有终端并绑定到其他话题；未新建终端，请在原话题继续。');
+              state.existingSessionNotice = true;
+            }
+          }
+          return;
+        }
       } else {
         // A freshLaunch starts a brand-new session and cannot duplicate one.
         // A live pane owned by another binding is already known to ft; only an
@@ -208,7 +231,34 @@ export class Wake {
             if (b.identitiesMatch(parent, live)) parentId = parent.paneId;
           } catch (error) { if (!ended(error)) throw error; }
         }
-        await b.updateGeneration(binding, { wakeAttempt: { phase: 'launching', at: b.now() } });
+        let account = null;
+        if (row.cli === 'claude' && b.config.claudeCswapPath) {
+          if ((binding.cswapRetryAt ?? 0) > b.now()) return;
+          try { account = await (b.currentClaudeAccount ?? currentClaudeAccount)(b.config.claudeCswapPath); }
+          catch {
+            const notify = !binding.cswapNotice;
+            await b.updateGeneration(binding, { cswapRetryAt: b.now() + 60000 });
+            if (notify) {
+              await b.feishu.reply(binding.topicId, '无法读取当前 Claude 账号或账号未登录；消息已保留，暂不启动。');
+              await b.updateGeneration(binding, { cswapNotice: true });
+            }
+            return;
+          }
+        }
+        // Another terminal may have appeared while cswap status was read.
+        // Re-scan immediately before recording a launch intent; the next tick
+        // will bind it, or warn if multiple processes exist.
+        if (row.cli === 'claude' && binding.sessionId) {
+          const rechecked = await b.sessionFollow.candidates(binding.sessionId);
+          if (rechecked.length) {
+            if (rechecked.length > 1) await this.warnDuplicate(binding, rechecked);
+            return;
+          }
+        }
+        if (await b.updateGeneration(binding, { wakeAttempt: { phase: 'launching', at: b.now() },
+          ...(account ? { claudeAccount: account, cswapRetryAt: null, cswapNotice: false } : {}) }) === false) return;
+        binding = b.store.binding(binding.chatId, binding.topicId);
+        if (!binding) return;
         // The persona file is re-passed on every launch, including resumes:
         // pi applies --append-system-prompt only for the lifetime of the process.
         // The binding copy wins so a restart keeps the file the topic was created with.
@@ -218,7 +268,12 @@ export class Wake {
         // keeps exactly what it already contains.
         const resume = binding.sessionId ? row.resume.replace('{id}', binding.sessionId) : null;
         const launch = binding.cliCommand && !/\b(?:resume|--session)\b/i.test(binding.cliCommand) ? binding.cliCommand : row.cli;
-        const base = resume ?? launch;
+        let base = resume ?? launch;
+        if (account) {
+          if (!/^claude(?:\s|$)/.test(base)) throw Object.assign(new Error('unsupported Claude launch'), { code: 'claude_launch_unsupported' });
+          const args = base.slice('claude'.length).trim();
+          base = `${shellQuote(b.config.claudeCswapPath)} run ${account} --${args ? ` ${args}` : ''}`;
+        }
         const typedLaunch = !resume && binding.cliCommandSentAt != null && binding.cliCommand === launch;
         const remembered = !typedLaunch && (resume || launch === row.launch || launch === row.cli) ? b.modelFor?.(binding) ?? null : null;
         const freshTopic = binding.freshLaunch && !binding.sessionId && (binding.modelFreshTopic === true ||

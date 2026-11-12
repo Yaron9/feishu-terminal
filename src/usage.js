@@ -19,7 +19,7 @@ export async function memoryAvailable() {
 }
 
 export async function runCswap({ timeoutMs = 20000 } = {}) {
-  const command = platform() === 'win32' ? 'cswap.exe' : join(homedir(), '.local', 'bin', 'cswap');
+  const command = process.env.FEISHU_CSWAP_PATH || (platform() === 'win32' ? 'cswap.exe' : join(homedir(), '.local', 'bin', 'cswap'));
   const { stdout } = await exec(command, ['list', '--json'], {
     timeout: timeoutMs, maxBuffer: 1024 * 1024, windowsHide: true,
   });

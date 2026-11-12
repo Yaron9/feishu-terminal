@@ -149,6 +149,19 @@ export class Reap {
     if (!row || b.stopped) return;
     let closed = false;
     for (;;) {
+      // A persisted or newly scheduled reap must never process a duplicated
+      // Claude session. A failed scan is also not proof that it is unique.
+      if (row.cli === 'claude') {
+        const binding = b.store.forPane(record.paneId);
+        const sessionId = record.sessionId ?? binding?.sessionId ?? binding?.claudeSessionId;
+        if (!sessionId) { await this.forget(record); return; }
+        let candidates;
+        try { candidates = await b.sessionFollow.candidates(sessionId); } catch { return; }
+        if (candidates.length > 1) {
+          if (binding) await b.wake.warnDuplicate(binding, candidates);
+          await this.forget(record); return;
+        }
+      }
       let terminal;
       try { terminal = await hc.inspect(record.paneId); }
       catch (error) { if (missing(error)) { await this.complete(record); return; } throw error; }

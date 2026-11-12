@@ -21,7 +21,8 @@ import { topicTitle, sessionTitle, cleanTitle, listTitle } from './topics.js';
 import { paneLabel } from './panes.js';
 import { PanePicker } from './picker.js';
 import { detectMenu, sameMenu, sameMenuChoices, approvalContext, resumeWarnings, menuControls, menuPageSize } from './menus.js';
-import { lookupCli, CLI_TABLE } from './cli-table.js';
+import { lookupCli, CLI_TABLE, shellQuote } from './cli-table.js';
+import { currentClaudeAccount } from './claude-account.js';
 import { modelKey, cleanModel, sameModel } from './group-model.js';
 import { matchMember } from './members.js';
 import { createUsageReader } from './usage.js';
@@ -60,6 +61,7 @@ export class Bridge {
     this.audit = audit ?? (record => appendAudit(config.auditFile, record));
     this.deliveryChains = new Map(); this.deliveryEvents = new EventEmitter().setMaxListeners(0);
     this.queues = new Map(); this.runtime = new Map(); this.pendingInputs = new Map(); this.stopped = false;
+    this.followBoundWarnings = new Set();
     this.reap = new Reap(this, reapOptions);
     this.registry = registry ?? createConfigRegistry(config);
     this.picker = new PanePicker(this);
@@ -540,7 +542,38 @@ export class Bridge {
     const resume = /(?:^|&&\s*)claude\s+--resume(?:=|\s+)(?:"([a-zA-Z0-9_-]+)"|'([a-zA-Z0-9_-]+)'|([a-zA-Z0-9_-]+))(?=\s|$)/u.exec(action.text);
     const sessionId = resume && (resume[1] ?? resume[2] ?? resume[3]);
     const original = this.config.sessionFollow !== 'warn' && sessionId &&
-      this.store.list().find(b => b.chatId === event.chatId && b.claudeSessionId === sessionId);
+      this.store.list().find(b => b.chatId === event.chatId && (b.claudeSessionId === sessionId || b.sessionId === sessionId));
+    if (this.config.claudeCswapPath && sessionId) {
+      const candidates = await this.sessionFollow.candidates(sessionId);
+      if (candidates.length > 1) {
+        await this.feishu.reply(event.topicId, '检测到多个 Claude 进程正在使用同一会话；未新建或结束终端，请先检查。'); return;
+      }
+      if (candidates.length) {
+        const terminals = await this.backend.list();
+        const terminal = this.sessionFollow.terminal(candidates[0], terminals, this.backend);
+        if (!terminal) { await this.feishu.reply(event.topicId, '该会话已在其他进程运行，无法安全绑定；未新建终端。'); return; }
+        const owner = this.store.forPane(terminal.pane_id);
+        if (owner) {
+          if (owner.chatId !== event.chatId) { await this.feishu.reply(event.topicId, '该会话已由其他话题使用，未新建终端。'); return; }
+          await this.store.transaction(data => { (data.topicPointers ??= []).push({ chatId: event.chatId, oldTopicId: event.messageId,
+            topicId: owner.topicId, title: owner.topicRoot?.text ?? owner.topicId }); });
+          await this.pointToTopic(event); return;
+        }
+        const identity = await this.identity(terminal.pane_id, true), root = await this.newRoot(terminal, action.text);
+        await this.store.bind({ chatId: event.chatId, topicId: event.messageId, paneId: terminal.pane_id, identity, ...root.session,
+          cli: 'claude', sessionId, claudeSessionId: sessionId, sessionSource: 'verified', sessionVerified: true,
+          ...(candidates[0].claudeAccount ? { claudeAccount: candidates[0].claudeAccount } : {}),
+          topicRoot: { type: 'user', text: action.text, createdAt: this.now() }, welcomePending: true });
+        const bound = this.store.binding(event.chatId, event.messageId);
+        await this.verify(bound); this.resubscribe();
+        await this.feishu.reply(event.topicId, '已绑定正在运行的 Claude 会话，未新建终端。'); return;
+      }
+      if (original) {
+        await this.store.transaction(data => { (data.topicPointers ??= []).push({ chatId: event.chatId, oldTopicId: event.messageId,
+          topicId: original.topicId, title: original.topicRoot?.text ?? original.topicId }); });
+        await this.pointToTopic(event); return;
+      }
+    }
     if (original) {
       await this.log(event, original, 'session_resume_input', action.text);
       const pane = await this.backend.create(action.text, this.registry.get(event.chatId)?.cwd ?? this.config.defaultCwd,
@@ -567,6 +600,18 @@ export class Bridge {
     const defaultRow = defaultCli ? CLI_TABLE.find(row => row.cli === defaultCli) : null;
     if (defaultRow && !/^\s*(?:codex|claude|pi)(?:\s|$)/i.test(action.text) && !/^\s*\//u.test(action.text)) {
       await this.createDormantTopic(event, action, defaultRow, group); return;
+    }
+    if (this.config.claudeCswapPath && /^\s*claude(?:\s|$)/i.test(action.text)) {
+      let account;
+      try { account = await (this.currentClaudeAccount ?? currentClaudeAccount)(this.config.claudeCswapPath); }
+      catch { await this.feishu.reply(event.topicId, '无法读取当前 Claude 账号，未启动终端。'); return; }
+      if (sessionId && (await this.sessionFollow.candidates(sessionId)).length) {
+        await this.feishu.reply(event.topicId, '该会话刚刚在其他终端启动；未新建终端，请在原话题继续。'); return;
+      }
+      const args = action.text.replace(/^\s*claude\b/i, '').trim();
+      action = { ...action, text: `${shellQuote(this.config.claudeCswapPath)} run ${account} --${args ? ` ${args}` : ''}` };
+    } else if (this.config.claudeCswapPath && (sessionId || /(?:^|[;&|]\s*)claude(?:\s|$)/i.test(action.text))) {
+      await this.feishu.reply(event.topicId, '请单独使用 Claude 启动或恢复命令，未启动终端。'); return;
     }
     const pane = await this.createPane(event.chatId);
     const identity = await this.identity(pane.pane_id);
@@ -1647,6 +1692,9 @@ export class Bridge {
         if (!followedSession || (['codex', 'pi'].includes(binding.cli) && binding.sessionSource !== 'verified')) return;
         const candidates = await this.sessionFollow.candidates(followedSession);
         if (!candidates.length) return;
+        if ((binding.cli === 'claude' || binding.claudeSessionId || candidates.some(candidate => candidate.cli === 'claude')) && candidates.length > 1) {
+          await this.wake.warnDuplicate(binding, candidates); return;
+        }
         const winner = candidates[0], terminals = await this.backend.list();
         const terminal = this.sessionFollow.terminal(winner, terminals, this.backend);
         if (!terminal) return; // Bare ssh: ft24 warning only, no termination.
@@ -1654,7 +1702,9 @@ export class Bridge {
             binding.sessionHandoff.winner.start === winner.start && terminal.pane_id === binding.paneId) return;
         if (terminal.pane_id === binding.paneId && candidates.length === 1) return;
         if (this.store.forPane(terminal.pane_id)?.topicId && this.store.forPane(terminal.pane_id).topicId !== binding.topicId) {
-          this.onError('session_follow_target_bound'); return;
+          const key = JSON.stringify([binding.chatId, binding.topicId, followedSession]);
+          if (!this.followBoundWarnings.has(key)) { this.followBoundWarnings.add(key); this.onError('session_follow_target_bound'); }
+          return;
         }
         const identity = await this.identity(terminal.pane_id, true);
         const live = await this.sessionFollow.process(winner.pid, winner.sessionId);
@@ -1700,6 +1750,8 @@ export class Bridge {
     await this.verify(binding);
     for (let i = 0; i < handoff.older.length; i++) {
       if (handoff.older[i].outcome) continue;
+      // A persisted handoff from an older release must not terminate Claude.
+      if (!['codex', 'pi'].includes(binding.cli) || binding.claudeSessionId || handoff.winner?.cli === 'claude') { handoff.older[i].outcome = 'preserved'; continue; }
       // A crash after this claim cannot resend a signal on restart.
       handoff.older[i].outcome = 'unverified';
       if (!await this.updateGeneration(binding, { sessionHandoff: handoff })) return;

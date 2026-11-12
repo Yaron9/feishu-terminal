@@ -1,6 +1,7 @@
 ﻿import { readdir, readFile, stat, open } from 'node:fs/promises';
 import { join, win32, posix } from 'node:path';
 import { safeModelValue } from './group-model.js';
+import { claudeConfigRoots } from './claude-config.js';
 
 // Compare foreign path styles without resolving them against this host's cwd.
 export function sameCwd(a, b) {
@@ -33,8 +34,10 @@ function result(matches) {
   return matches[0] ?? null;
 }
 export async function probeClaude({ cwd, startedAfterMs = 0, home }) {
-  const dir = join(home, '.claude', 'sessions'), matches = [];
-  for (const entry of await names(dir)) {
+  const matches = [];
+  for (const root of await claudeConfigRoots({ home })) {
+    const dir = join(root, 'sessions');
+    for (const entry of await names(dir)) {
     if (!entry.isFile() || !/^\d+\.json$/.test(entry.name)) continue;
     const file = join(dir, entry.name);
     if (!await recent(file, startedAfterMs)) continue;
@@ -42,6 +45,7 @@ export async function probeClaude({ cwd, startedAfterMs = 0, home }) {
       const { sessionId, cwd: savedCwd, pid } = JSON.parse(await readFile(file, 'utf8'));
       if (Number.isSafeInteger(pid) && pid > 0 && entry.name === `${pid}.json` && typeof sessionId === 'string' && /^[a-zA-Z0-9_-]+$/.test(sessionId) && sameCwd(cwd, savedCwd)) matches.push({ sessionId, source: file });
     } catch { /* incomplete or invalid session */ }
+    }
   }
   return result(matches);
 }

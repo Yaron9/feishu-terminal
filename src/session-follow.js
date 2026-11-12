@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { localFiles } from './transcripts/files.js';
 import { lookupCli, resumeSessionId } from './cli-table.js';
+import { claudeConfigFromEnv, claudeProcessConfig, claudeConfigRoots } from './claude-config.js';
 
 // All OS effects are injectable. Only numeric *.json session files are opened;
 // session payloads are projected immediately and never retained or audited.
@@ -32,8 +33,10 @@ export class SessionFollow {
     if (!sessionId) sessionId = resumeSessionId(row, terminal.foreground?.argv) ?? resumeSessionId(row, terminal.argv);
     if (!sessionId && row.cli === 'claude') sessionId = await this.sessionIdOf(terminal.foreground?.pid ?? terminal.foreground_pid);
     const sessionVerified = Boolean(sessionId);
+    const pid = terminal.foreground?.pid ?? terminal.foreground_pid;
+    const claudeAccount = row.cli === 'claude' && sessionVerified ? (await claudeProcessConfig(pid, this)).account : null;
     const probe = sessionId ? null : await row.probe({ home: this.home, cwd, startedAfterMs: terminal.created_ms ?? 0 });
-    return { cli: row.cli, cwd, sessionId: sessionId ?? probe?.sessionId ?? null, sessionVerified, sessionStartedAt: probe?.startedAt ?? null, probeCandidates: probe ? (probe.candidates ?? [probe]) : [] };
+    return { cli: row.cli, cwd, sessionId: sessionId ?? probe?.sessionId ?? null, sessionVerified, claudeAccount, sessionStartedAt: probe?.startedAt ?? null, probeCandidates: probe ? (probe.candidates ?? [probe]) : [] };
   }
 // Text ft typed into its own pane appears verbatim in the CLI session file.
   // Matching that exact text attributes a probe candidate to the one binding
@@ -69,14 +72,15 @@ export class SessionFollow {
       const facts = await this.describe(terminal);
       if ((!facts.sessionVerified || facts.sessionId !== sessionId) && terminal.labels?.session !== sessionId) continue;
       result.push({ pid: this.backend.processOf(terminal), start: terminal.created_ms,
-        terminalId: terminal.pane_id, sessionId, cli: facts.cli, hcIdentity: this.backend.identity(terminal) });
+        terminalId: terminal.pane_id, sessionId, cli: facts.cli, ...(facts.claudeAccount ? { claudeAccount: facts.claudeAccount } : {}), hcIdentity: this.backend.identity(terminal) });
     }
     return result;
   }
   async sessionIdOf(pid) {
     try {
       if (!Number.isSafeInteger(pid) || pid <= 0) return null;
-      const { pid: savedPid, sessionId } = JSON.parse(await this.files.readFile(join(this.home, '.claude', 'sessions', `${pid}.json`)));
+      const { configDir } = await claudeProcessConfig(pid, this);
+      const { pid: savedPid, sessionId } = JSON.parse(await this.files.readFile(join(configDir, 'sessions', `${pid}.json`)));
       return savedPid === pid && typeof sessionId === 'string' && /^[a-zA-Z0-9_-]+$/.test(sessionId) ? sessionId : null;
     } catch { return null; }
   }
@@ -91,21 +95,26 @@ export class SessionFollow {
         const value = Number(fields[19]); return Number.isSafeInteger(value) && value > 0 ? value : null;
       };
       const first = await start(); if (!first) return null;
-      const { pid: savedPid, sessionId: savedId } = JSON.parse(await this.files.readFile(join(this.home, '.claude', 'sessions', `${pid}.json`)));
-      if (savedPid !== pid || savedId !== sessionId || (await this.read(join(base, 'comm'), 'utf8')).trim() !== 'claude') return null;
       const env = Object.fromEntries((await this.read(join(base, 'environ'), 'utf8')).split('\0').filter(x => x.includes('='))
         .map(x => { const i = x.indexOf('='); return [x.slice(0, i), x.slice(i + 1)]; }));
+      const { configDir, account } = claudeConfigFromEnv(env, this.home);
+      const { pid: savedPid, sessionId: savedId } = JSON.parse(await this.files.readFile(join(configDir, 'sessions', `${pid}.json`)));
+      if (savedPid !== pid || savedId !== sessionId || (await this.read(join(base, 'comm'), 'utf8')).trim() !== 'claude') return null;
       if (await start() !== first || (await this.read(join(base, 'comm'), 'utf8')).trim() !== 'claude') return null;
-      return { pid, start: first, sessionId, terminalId: env.HC_TERMINAL_ID ? `hc:${env.HC_TERMINAL_ID}` : env.HERDR_PANE_ID ?? null };
+      return { pid, start: first, sessionId, cli: 'claude', ...(account ? { claudeAccount: account } : {}), terminalId: env.HC_TERMINAL_ID ? `hc:${env.HC_TERMINAL_ID}` : env.HERDR_PANE_ID ?? null };
     } catch { return portable ? (await this.hcCandidates(sessionId)).find(p => p.pid === pid) ?? null : null; }
   }
   async candidates(sessionId) {
-    let entries;
-    try { entries = await this.files.list(join(this.home, '.claude', 'sessions')); } catch { entries = []; }
-    const result = [];
-    for (const entry of entries.filter(e => /^\d+\.json$/.test(e.name))) {
-      const candidate = await this.process(Number(entry.name.slice(0, -5)), sessionId, false);
-      if (candidate) result.push(candidate);
+    const result = [], seenPids = new Set();
+    for (const root of await claudeConfigRoots({ home: this.home, files: this.files })) {
+      let entries;
+      try { entries = await this.files.list(join(root, 'sessions')); } catch { entries = []; }
+      for (const entry of entries.filter(e => /^\d+\.json$/.test(e.name))) {
+        const pid = Number(entry.name.slice(0, -5));
+        if (seenPids.has(pid)) continue;
+        const candidate = await this.process(pid, sessionId, false);
+        if (candidate) { result.push(candidate); seenPids.add(pid); }
+      }
     }
     for (const candidate of await this.hcCandidates(sessionId)) {
       if (!result.some(p => p.terminalId === candidate.terminalId || p.pid === candidate.pid)) result.push(candidate);

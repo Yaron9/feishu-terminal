@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join, basename } from 'node:path';
 import { localFiles } from './files.js';
 import { probeClaude, lookupCli } from '../cli-table.js';
+import { claudeProcessConfig, claudeConfigRoots } from '../claude-config.js';
 import { paneProcess } from './proc.js';
 import { readJsonl } from './jsonl.js';
 import { emptyBackground, trackBackground, stopBackground } from './background.js';
@@ -65,13 +66,15 @@ export class ClaudeTranscript {
     if (!pid) return null;
     try {
       // Exact .json filename only. Never enumerate or open the adjacent *.key files.
-      const { sessionId, cwd, pid: sessionPid } = JSON.parse(await this.files.readFile(join(this.home, '.claude', 'sessions', `${pid}.json`)));
+      const { configDir } = await claudeProcessConfig(pid, { home: this.home, procRoot: this.procRoot });
+      const sessionFile = join(configDir, 'sessions', `${pid}.json`);
+      const { sessionId, cwd, pid: sessionPid } = JSON.parse(await this.files.readFile(sessionFile));
       if (Number(sessionPid) !== pid || typeof cwd !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(sessionId)) return null;
-      const path = join(this.home, '.claude', 'projects', projectDirectory(cwd), `${sessionId}.jsonl`);
+      const path = join(configDir, 'projects', projectDirectory(cwd), `${sessionId}.jsonl`);
       // Validate the actual escaped directory/file rather than guessing another project.
       if (!(await this.files.stat(path)).isFile) return null;
       const previous = this.sessions.get(path);
-      const restartedAt = new Date((await this.files.stat(join(this.home, '.claude', 'sessions', `${pid}.json`))).mtimeMs).toISOString();
+      const restartedAt = new Date((await this.files.stat(sessionFile)).mtimeMs).toISOString();
       this.remember(this.sessions, path, { sessionId, pid, restartedAt, restarted: previous?.restarted || Boolean(previous && previous.pid !== pid) });
       return path;
     } catch { return null; }
@@ -79,17 +82,21 @@ export class ClaudeTranscript {
   async duplicates(path) {
     const session = this.sessions.get(path);
     if (!session) return [];
-    const directory = join(this.home, '.claude', 'sessions');
-    let entries;
-    try { entries = await this.files.list(directory); } catch { return []; }
     const duplicates = [];
-    for (const entry of entries.filter(entry => /^\d+\.json$/.test(entry.name))) {
+    for (const root of await claudeConfigRoots({ home: this.home, files: this.files })) {
+      const directory = join(root, 'sessions');
+      let entries;
+      try { entries = await this.files.list(directory); } catch { continue; }
+      for (const entry of entries.filter(entry => /^\d+\.json$/.test(entry.name))) {
       try {
         // Project only these two fields; never retain or log session payloads.
         const { pid, sessionId } = JSON.parse(await this.files.readFile(join(directory, entry.name)));
         if (!Number.isSafeInteger(pid) || pid <= 0 || entry.name !== `${pid}.json` || pid === session.pid || sessionId !== session.sessionId) continue;
-        if ((await procReadFile(join(this.procRoot, String(pid), 'comm'), 'utf8')).trim() === 'claude') duplicates.push(pid);
+        if ((await procReadFile(join(this.procRoot, String(pid), 'comm'), 'utf8')).trim() !== 'claude') continue;
+        const { configDir } = await claudeProcessConfig(pid, { home: this.home, procRoot: this.procRoot });
+        if (configDir === root && !duplicates.includes(pid)) duplicates.push(pid);
       } catch { /* Exited, inaccessible or invalid session. */ }
+      }
     }
     return duplicates.sort((a, b) => a - b);
   }

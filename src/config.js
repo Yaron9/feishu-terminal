@@ -38,6 +38,13 @@ export async function loadConfig(env = process.env) {
   if ('appId' in config || 'appSecret' in config || 'FEISHU_APP_SECRET' in config) throw new Error('Credentials belong only in env/.env');
   const backends = config.backends ?? ['hc', 'herdr'];
   const newTerminalBackend = config.newTerminalBackend ?? 'hc', sessionFollow = config.sessionFollow ?? 'newest';
+  let claudeCswapPath = env.FEISHU_CSWAP_PATH;
+  if (claudeCswapPath !== undefined && (typeof claudeCswapPath !== 'string' || !isAbsolute(claudeCswapPath)))
+    throw new Error('FEISHU_CSWAP_PATH must be an absolute path');
+  if (claudeCswapPath === undefined && process.platform === 'linux') {
+    const candidate = join(homedir(), '.local', 'bin', 'cswap');
+    if (await stat(candidate).then(info => info.isFile(), () => false)) claudeCswapPath = candidate;
+  }
   const idleMinutes = config.idleMinutes === undefined ? 10 : config.idleMinutes;
   if (typeof idleMinutes !== 'number' || !Number.isFinite(idleMinutes) || idleMinutes <= 0)
     throw new Error('idleMinutes must be a positive finite number');
@@ -49,6 +56,7 @@ export async function loadConfig(env = process.env) {
     ...(config.defaultModels === undefined ? {} : { defaultModels: config.defaultModels }),
     ...(config.groups === undefined ? {} : { groups: config.groups }),
     backends, newTerminalBackend, sessionFollow, idleMinutes,
+    ...(claudeCswapPath ? { claudeCswapPath } : {}),
     stateFile: resolve(dirname(filename), config.stateFile || join(homedir(), '.local/state/feishu-terminal/bridge.json')),
     auditFile: resolve(dirname(filename), config.auditFile || join(homedir(), '.local/state/feishu-terminal/audit.jsonl')) };
 }

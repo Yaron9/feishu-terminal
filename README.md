@@ -271,6 +271,8 @@ Registry groups may provide `isOperator(openId) => boolean` to decide operator a
 
 宿主可通过 `bridge.deliver({ chatId, member, text, from, fresh })` 投递到群组或成员话题；`fresh: true` 总是新建话题，即使同时传入 `topicId`。默认选择最近可用话题，跳过冻结或存在待核查队列的话题；同群同成员的目标选择保持串行。
 
+Linux 独立版发现 `~/.local/bin/cswap` 时，Claude 启动和续接使用 `cswap status` 的当前账号并通过 `cswap run` 启动；`FEISHU_CSWAP_PATH` 可指定绝对路径。当前账号不可读取或未登录时保留消息并提示，不自动登录或切换账号。已经运行的会话优先复用原终端；发现多个 Claude 进程使用同一会话时仅提示，不自动结束进程。
+
 群配置可选 `defaultModels: { codex: { model: 'example-model', effort: 'high' } }`，顶层配置也可提供默认值，群配置优先。
 模型名、可选 provider 和 effort 均须为安全的标识符。已有话题恢复时优先使用该话题实际使用的模型，否则使用群默认模型；
 新话题首次启动优先使用该群该引擎最近一次观察到的模型，其次才使用群默认模型。未配置时保留 CLI 自身默认值，
