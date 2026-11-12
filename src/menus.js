@@ -114,14 +114,19 @@ export function detectMenu(text = '', { status, cli } = {}) {
   const askTitleIndex = numberedRows ? lines.slice(0, numberRows[0].index).findLastIndex(line => !chrome(unbox(line).trim())) : -1;
   const askTitle = askTitleIndex >= 0 ? unbox(lines[askTitleIndex]).trim() : '';
   const approval = /permission|allow|confirm|proceed|do you want|would you like|是否|确认|允许/i.test(askTitle);
+  const selectedNumber = numberedRows && numberRows.some(row => /^\s*[❯›>]/u.test(lines[row.index]));
+  const question = /[?？]\s*$/.test(askTitle);
+  // A selected numbered option, a live navigation footer and a question are
+  // stronger evidence than an agent status that has not updated yet.
+  const liveWorkingApproval = numberedRows && selectedNumber && footer && (approval || question || titleHint.test(askTitle));
   // A prompt that spells out its question and its numbered choices is a menu
   // even when the pane still reads idle: the screen itself is the evidence.
-  if (status !== undefined && !['blocked', 'waiting'].includes(status) && !tableMenu &&
+  if (status !== undefined && !['blocked', 'waiting'].includes(status) && !tableMenu && !liveWorkingApproval &&
       !(approval && numberedRows && status !== 'working')) return empty();
   if (numberedRows) {
     const cursor = numberRows.some(row => /^\s*[❯›>]/u.test(lines[row.index]));
     const pickerTitle = lines.slice(0, numberRows[0].index).findLastIndex(line => titleHint.test(line) && !hint.test(line));
-    if ((cursor || footer) && (approval || (cursor && pickerTitle >= 0) || (cursor && updateMenu))) {
+    if ((cursor || footer) && (approval || (cursor && pickerTitle >= 0) || (cursor && updateMenu) || (cursor && footer && question))) {
       return { kind: 'numbered', title: askTitle, ...contextAbove(lines, askTitleIndex), items: numberRows.map(row => ({ label: row.match[2].replace(/\s*[│┃║]\s*$/u, '').trim(), sublabel: '', key: row.match[1] })),
         cursorIndex: numberRows.findIndex(row => /^\s*[❯›>]/u.test(lines[row.index])) };
     }
@@ -181,8 +186,8 @@ export function detectMenu(text = '', { status, cli } = {}) {
 }
 
 export const sameMenu = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-export const sameMenuChoices = (a, b) => JSON.stringify(a && [a.kind, a.title, a.context ?? '', a.items.map(item => item.label)]) ===
-  JSON.stringify(b && [b.kind, b.title, b.context ?? '', b.items.map(item => item.label)]);
+export const sameMenuChoices = (a, b) => JSON.stringify(a && [a.kind, a.title, a.context ?? '', a.items.map(item => [item.label, item.key ?? null])]) ===
+  JSON.stringify(b && [b.kind, b.title, b.context ?? '', b.items.map(item => [item.label, item.key ?? null])]);
 
 export function resumeWarnings(menu, panes, paneId, screen = '') {
   if (menu?.kind !== 'list' || !/resume\s+session|恢复会话/i.test(menu.title)) return {};

@@ -125,7 +125,12 @@
               "nonce": "nonce",
               "key": "esc"
             }
-          },
+          }
+        ]
+      },
+      {
+        "tag": "action",
+        "actions": [
           {
             "tag": "button",
             "text": {
@@ -138,7 +143,12 @@
               "nonce": "nonce",
               "key": "y"
             }
-          },
+          }
+        ]
+      },
+      {
+        "tag": "action",
+        "actions": [
           {
             "tag": "button",
             "text": {
@@ -169,7 +179,12 @@
               "nonce": "nonce",
               "key": "ctrl+c"
             }
-          },
+          }
+        ]
+      },
+      {
+        "tag": "action",
+        "actions": [
           {
             "tag": "button",
             "text": {

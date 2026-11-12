@@ -125,7 +125,12 @@
               "nonce": "nonce",
               "key": "esc"
             }
-          },
+          }
+        ]
+      },
+      {
+        "tag": "action",
+        "actions": [
           {
             "tag": "button",
             "text": {
@@ -138,7 +143,12 @@
               "nonce": "nonce",
               "key": "y"
             }
-          },
+          }
+        ]
+      },
+      {
+        "tag": "action",
+        "actions": [
           {
             "tag": "button",
             "text": {
@@ -169,7 +179,12 @@
               "nonce": "nonce",
               "key": "ctrl+c"
             }
-          },
+          }
+        ]
+      },
+      {
+        "tag": "action",
+        "actions": [
           {
             "tag": "button",
             "text": {
@@ -445,114 +460,78 @@
           "content": "**等待你确认：** 请按 Enter 继续\n<font color='grey'>点按钮等于在终端里按对应的键</font>"
         },
         {
-          "tag": "column_set",
-          "flex_mode": "none",
-          "columns": [
+          "tag": "button",
+          "width": "fill",
+          "text": {
+            "tag": "plain_text",
+            "content": "Enter 继续"
+          },
+          "type": "default",
+          "behaviors": [
             {
-              "tag": "column",
-              "width": "weighted",
-              "weight": 1,
-              "elements": [
-                {
-                  "tag": "button",
-                  "text": {
-                    "tag": "plain_text",
-                    "content": "Enter 继续"
-                  },
-                  "type": "default",
-                  "behaviors": [
-                    {
-                      "type": "callback",
-                      "value": {
-                        "topic_id": "topic",
-                        "nonce": "nonce",
-                        "key": "enter"
-                      }
-                    }
-                  ]
-                }
-              ]
-            },
-            {
-              "tag": "column",
-              "width": "weighted",
-              "weight": 1,
-              "elements": [
-                {
-                  "tag": "button",
-                  "text": {
-                    "tag": "plain_text",
-                    "content": "Esc 取消"
-                  },
-                  "type": "default",
-                  "behaviors": [
-                    {
-                      "type": "callback",
-                      "value": {
-                        "topic_id": "topic",
-                        "nonce": "nonce",
-                        "key": "esc"
-                      }
-                    }
-                  ]
-                }
-              ]
-            },
-            {
-              "tag": "column",
-              "width": "weighted",
-              "weight": 1,
-              "elements": [
-                {
-                  "tag": "button",
-                  "text": {
-                    "tag": "plain_text",
-                    "content": "Ctrl-C 中断"
-                  },
-                  "type": "default",
-                  "behaviors": [
-                    {
-                      "type": "callback",
-                      "value": {
-                        "topic_id": "topic",
-                        "nonce": "nonce",
-                        "key": "ctrl+c"
-                      }
-                    }
-                  ]
-                }
-              ]
+              "type": "callback",
+              "value": {
+                "topic_id": "topic",
+                "nonce": "nonce",
+                "key": "enter"
+              }
             }
           ]
         },
         {
-          "tag": "column_set",
-          "flex_mode": "none",
-          "columns": [
+          "tag": "button",
+          "width": "fill",
+          "text": {
+            "tag": "plain_text",
+            "content": "Esc 取消"
+          },
+          "type": "default",
+          "behaviors": [
             {
-              "tag": "column",
-              "width": "weighted",
-              "weight": 1,
-              "elements": [
-                {
-                  "tag": "button",
-                  "text": {
-                    "tag": "plain_text",
-                    "content": "刷新"
-                  },
-                  "type": "default",
-                  "behaviors": [
-                    {
-                      "type": "callback",
-                      "value": {
-                        "topic_id": "topic",
-                        "nonce": "nonce",
-                        "key": "refresh"
-                      }
-                    }
-                  ]
-                }
-              ]
+              "type": "callback",
+              "value": {
+                "topic_id": "topic",
+                "nonce": "nonce",
+                "key": "esc"
+              }
+            }
+          ]
+        },
+        {
+          "tag": "button",
+          "width": "fill",
+          "text": {
+            "tag": "plain_text",
+            "content": "Ctrl-C 中断"
+          },
+          "type": "default",
+          "behaviors": [
+            {
+              "type": "callback",
+              "value": {
+                "topic_id": "topic",
+                "nonce": "nonce",
+                "key": "ctrl+c"
+              }
+            }
+          ]
+        },
+        {
+          "tag": "button",
+          "width": "fill",
+          "text": {
+            "tag": "plain_text",
+            "content": "刷新"
+          },
+          "type": "default",
+          "behaviors": [
+            {
+              "type": "callback",
+              "value": {
+                "topic_id": "topic",
+                "nonce": "nonce",
+                "key": "refresh"
+              }
             }
           ]
         }

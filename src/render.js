@@ -134,6 +134,15 @@ export function screenControls(text = '') {
     ...(yesNo ? [['y 同意', 'y'], ['n 拒绝', 'n']] : []), ['Ctrl-C 中断', 'ctrl+c'], ['刷新', 'refresh']];
 }
 
+function screenControlLabel(text, key, fallback) {
+  if (!/^[1-9]$/.test(String(key))) return fallback;
+  for (const line of clean(text).split('\n')) {
+    const match = /^\s*(?:[❯›>│┃║]\s*)?([1-9])[.)、．）]\s*(\S.*)$/u.exec(line);
+    if (match?.[1] === String(key)) return `${match[1]}. ${Array.from(match[2]).slice(0, 500).join('')}`;
+  }
+  return fallback;
+}
+
 function blockedPrompt(text) {
   const lines = stripChrome(text).split('\n').map(line => line.trim()).filter(Boolean);
   const candidates = lines.filter(line => !/^(?:[❯›>]\s*)?\d[.)、．）]/.test(line));
@@ -173,14 +182,14 @@ export function turnCard({ turn, topicId, nonce, note, screen = '', menuUI, supp
   const blocked = !turn.settled && turn.status === 'blocked';
   if (blocked) elements.push(blockedPrompt(screen || turn.text));
   const buttons = screenControls(screen || turn.text);
-  if (blocked) for (let i = 0; i < buttons.length; i += 3) elements.push({
-    tag: 'column_set', flex_mode: 'none', columns: buttons.slice(i, i + 3).map(([label, key]) => ({
-      tag: 'column', width: 'weighted', weight: 1, elements: [{
-        tag: 'button', text: { tag: 'plain_text', content: label }, type: 'default',
-        behaviors: [{ type: 'callback', value: { topic_id: topicId, nonce, key } }],
-      }],
-    })),
-  });
+  if (blocked) for (const [label, key] of buttons) {
+    const full = screenControlLabel(screen || turn.text, key, label);
+    if (/^[1-9]$/.test(String(key))) elements.push({ tag: 'interactive_container', width: 'fill', height: 'auto',
+      has_border: true, border_color: 'grey', corner_radius: '8px',
+      behaviors: [{ type: 'callback', value: { topic_id: topicId, nonce, key } }], elements: [markdown(literal(full))] });
+    else elements.push({ tag: 'button', width: 'fill', text: { tag: 'plain_text', content: label }, type: 'default',
+      behaviors: [{ type: 'callback', value: { topic_id: topicId, nonce, key } }] });
+  }
   const failed = ['error', 'failed', 'frozen'].includes(turn.status);
   const activity = failed ? '出错' : turn.settled ? (running.length ? `本轮完成 · 后台 ${running.length} 个任务运行中` : '已完成') : blocked ? '等待你确认' : '工作中';
   const contextual = turn.status === 'frozen' ? RECOVERY_TIP : failed || blocked ? '' :
@@ -258,12 +267,12 @@ export function screenCard({ paneId, label = '终端', agent, topicId, nonce, st
   if (status === 'blocked') {
     elements.push(blockedPrompt(text));
     const buttons = screenControls(text);
-    for (let i = 0; i < buttons.length; i += 3) elements.push({
-      tag: 'action', actions: buttons.slice(i, i + 3).map(([label, key]) => ({
-        tag: 'button', text: { tag: 'plain_text', content: label }, type: 'default',
-        value: { topic_id: topicId, nonce, key },
-      })),
-    });
+    for (const [label, key] of buttons) {
+      if (/^[1-9]$/.test(String(key))) elements.push(markdown(literal(screenControlLabel(text, key, label))));
+      elements.push({ tag: 'action', actions: [{ tag: 'button',
+        text: { tag: 'plain_text', content: /^[1-9]$/.test(String(key)) ? `选择 ${key}` : label }, type: 'default',
+        value: { topic_id: topicId, nonce, key } }] });
+    }
   }
   const shell = agent === null || (agent === undefined && status === 'unknown');
   const activity = shell ? (status === 'blocked' ? '等待你确认' : status === 'working' ? '运行中' : '空闲') :

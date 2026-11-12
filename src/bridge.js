@@ -430,6 +430,7 @@ export class Bridge {
   async stop() {
     this.stopped = true; clearInterval(this.timer); this.unsubscribe?.();
     await this.sessionScanPending?.catch(() => {});
+    await this.treeScanPending?.catch(() => {});
     await this.scopeNoticePending?.catch(() => {});
     await this.queue; await this.backend.dispose();
   }
@@ -1765,7 +1766,14 @@ export class Bridge {
         scan.then(() => { if (this.sessionScanPending === scan) this.sessionScanPending = null; });
       }
       if (waitForScan) await this.sessionScanPending;
-      await this.tree.tick();
+      // Tree maintenance can make several remote API calls. Keep one run in
+      // flight without delaying live terminal output and approval controls.
+      if (!this.treeScanPending) {
+        const scan = this.tree.tick().catch(error => this.reportFailure('tree_scan_failed', error));
+        this.treeScanPending = scan;
+        scan.then(() => { if (this.treeScanPending === scan) this.treeScanPending = null; });
+      }
+      if (waitForScan) await this.treeScanPending;
     })().then(() => Promise.all(this.store.list().filter(b => this.registry.get(b.chatId) && !b.frozen && this.state(b).verified).map(binding =>
       this.enqueue(async () => {
         if (!this.store.binding(binding.chatId, binding.topicId)) return;
@@ -1775,6 +1783,10 @@ export class Bridge {
             (['working', 'blocked'].includes(state.status) || !binding.inputTranscriptSeen) ? 250 : 1000;
           if (state.dirty || this.now() - state.lastRead >= interval) await this.refresh(binding, false, false, true);
         } catch (error) { this.reportFailure('output_refresh_failed', error); }
+        // Approvals should not wait behind a slow transcript publication.
+        if (state.menu?.kind) {
+          try { await this.refreshCard(binding); } catch (error) { this.reportFailure('card_refresh_failed', error); }
+        }
         try { await this.flush(binding); } catch (error) { this.reportFailure('output_flush_failed', error); }
         try { await this.refreshCard(binding); } catch (error) { this.reportFailure('card_refresh_failed', error); }
       }, `output:${binding.topicId}`)
@@ -1945,6 +1957,19 @@ export class Bridge {
     state.lastRead = now; state.dirty = false;
     const pane = panes.find(p => p.pane_id === binding.paneId && p.terminal_id === binding.identity.terminalId);
     if (!pane) throw Object.assign(new Error('Binding unverified'), { code: 'binding_unverified' });
+    const previousMenu = state.menu;
+    let urgentMenu = detectMenu(visible.text, { status: state.status, cli: agent?.agent ?? binding.cli });
+    if (binding.menuSelected && selectedMenuSignature(urgentMenu) === binding.selectedMenu && now - binding.selectedMenuAt < 5000)
+      urgentMenu = detectMenu('');
+    if (urgentMenu.kind && (!binding.menuCardId || !sameMenuChoices(previousMenu, urgentMenu))) {
+      state.menu = urgentMenu; state.visible = visible.text; state.forceTurnCard = true; state.cardPending = true;
+      try { await this.refreshCard(binding); }
+      catch (error) { this.reportFailure('card_refresh_failed', error); }
+      finally { if (!state.dirty) state.menu = previousMenu; }
+      // If a desktop choice changed during publication, do not process the
+      // older screen snapshot again; the next poll will read the new screen.
+      if (state.dirty) return;
+    }
     await this.syncTopicTitle(binding, pane);
     await this.initializeTranscript(binding, { ...pane, agent: agent?.agent ?? pane.agent });
     const recent = state.transcriptSource ? visible : (await this.readVerified(binding, () => this.backend.read(binding.paneId))).read;
@@ -2098,6 +2123,15 @@ export class Bridge {
       }
     });
   }
+  async currentMenu(binding) {
+    const { pane, read } = await this.readVerified(binding, async () => ({
+      pane: await this.backend.get(binding.paneId),
+      read: (await this.backend.read(binding.paneId, { source: 'visible' })).read,
+    }));
+    return { text: read.text, menu: detectMenu(read.text, {
+      status: this.backend.status(pane, read.text), cli: pane.agent ?? binding.cli,
+    }) };
+  }
   async publishMenuCard(binding) {
     const state = this.state(binding), menu = state.menu ?? detectMenu(state.visible);
     if (binding.pendingCard) return;
@@ -2144,6 +2178,7 @@ export class Bridge {
         turnId: prepared.turnId, cardSignature: prepared.signature };
       if (!await this.updateGeneration(binding, { pendingMenuCard: pending })) return;
     }
+    if (menu.kind && this.now() < (state.menuRetryAt ?? 0)) return;
     try {
       await this.verify(binding);
       const current = this.store.binding(binding.chatId, binding.topicId);
@@ -2151,7 +2186,24 @@ export class Bridge {
         await this.updateGeneration(current, { pendingMenuCard: null });
         return;
       }
-      if (!await this.updateGeneration(binding, { menuAttemptAt: this.now() })) return;
+      if (pending.menu?.kind) {
+        const live = await this.currentMenu(binding);
+        if (!sameMenuChoices(pending.menu, live.menu)) {
+          // A lost reply may already be visible. Reuse its UUID to discover
+          // that message, then retire it; never abandon an uncertain send.
+          const uncertainCreate = !pending.targetId && (pending.attemptedAt != null || current?.menuAttemptAt != null);
+          if (!uncertainCreate) {
+            await this.updateGeneration(binding, { pendingMenuCard: null });
+            state.menu = live.menu; state.visible = live.text; state.dirty = true;
+            const currentBinding = this.store.binding(binding.chatId, binding.topicId);
+            if (live.menu.kind || (currentBinding?.menuCardId && currentBinding.menuCardId === currentBinding.cardId))
+              await this.publishMenuCard(currentBinding);
+            return;
+          }
+        }
+      }
+      pending.attemptedAt ??= this.now();
+      if (!await this.updateGeneration(binding, { menuAttemptAt: this.now(), pendingMenuCard: pending })) return;
       let id = pending.targetId;
       if (id) {
         try { await this.patchCard(id, pending.card, 'menu'); }
@@ -2176,6 +2228,14 @@ export class Bridge {
         menuSignature: pending.signature, menuPageSize: pending.pageSize, cardMenu: pending.menu,
         cardMenuScreenHash: pending.screenHash });
       state.menuRetryAt = 0; state.menuFailures = 0;
+      if (pending.menu?.kind) {
+        const live = await this.currentMenu(binding);
+        if (!sameMenuChoices(pending.menu, live.menu)) {
+          state.menu = live.menu; state.visible = live.text; state.dirty = true;
+          await this.publishMenuCard(this.store.binding(binding.chatId, binding.topicId));
+          return;
+        }
+      }
       if (!menu.kind) await this.publishMenuCard(this.store.binding(binding.chatId, binding.topicId));
     } catch (error) {
       state.menuRetryAt = this.now() + Math.min(30000, 1000 * 2 ** (state.menuFailures ?? 0));

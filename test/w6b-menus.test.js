@@ -111,7 +111,7 @@ test('a typed list item still requires the duplicate-session confirmation before
   assert.deepEqual(keys(h).map(c => c.params.keys), [['enter']]);
 });
 
-test('a stale tap reconciles an uncertain menu patch before updating that same card to the latest context', async t => {
+test('a stale tap replaces an uncertain menu patch with the latest context without replaying stale choices', async t => {
   const { h, pane } = await setup(t), b = bound(h), patch = h.feishu.patch.bind(h.feishu);
   h.feishu.patch = async (id, card) => {
     if (id === b.menuCardId) throw new Error('lost patch acknowledgement');
@@ -128,7 +128,7 @@ test('a stale tap reconciles an uncertain menu patch before updating that same c
     }
     return patch(id, card);
   };
-  await click(h, '1'); assert.equal(keys(h).length, 0); assert.ok(reconciled);
+  await click(h, '1'); assert.equal(keys(h).length, 0); assert.equal(reconciled, false);
   assert.match(JSON.stringify(h.feishu.calls.findLast(c => c.type === 'patch' && c.id === b.menuCardId).card), /npm test -- latest/);
   assert.equal(bound(h).pendingMenuCard, null);
 });
