@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { CLI_TABLE, lookupCli, sameCwd, instructionsArg, modelArgs, shellQuote } from './cli-table.js';
-import { currentClaudeAccount } from './claude-account.js';
+import { currentClaudeAccount, inheritedClaudeAccount } from './claude-account.js';
 import { screenCard } from './render.js';
 import { topicTitle } from './topics.js';
 import { terminalLabels } from './terminal-labels.js';
@@ -80,6 +80,9 @@ export class Wake {
       }
       const claudeAccount = facts.cli === 'claude' && facts.sessionVerified && facts.sessionId === id && Number.isSafeInteger(facts.claudeAccount)
         ? facts.claudeAccount : item.claudeAccount;
+      if (facts.cli === 'claude' && facts.sessionVerified && typeof id === 'string' && /^[a-zA-Z0-9_-]+$/.test(id) &&
+          !['__proto__', 'constructor', 'prototype'].includes(id) && Number.isSafeInteger(facts.claudeAccount) && facts.claudeAccount > 0)
+        (data.claudeAccounts ??= {})[id] = facts.claudeAccount;
       if (changed || id !== item.sessionId || source !== item.sessionSource || claudeAccount !== item.claudeAccount) {
         // Preserve the engine association of a legacy model before a real CLI change.
         if (facts.cli && item.cli && facts.cli !== item.cli && item.model && item.modelCli == null) item.modelCli = item.cli;
@@ -234,7 +237,8 @@ export class Wake {
         let account = null;
         if (row.cli === 'claude' && b.config.claudeCswapPath) {
           if ((binding.cswapRetryAt ?? 0) > b.now()) return;
-          try { account = await (b.currentClaudeAccount ?? currentClaudeAccount)(b.config.claudeCswapPath); }
+          try { account = await inheritedClaudeAccount({ sessionId: binding.sessionId, savedAccounts: b.store.data.claudeAccounts,
+            follow: b.sessionFollow, command: b.config.claudeCswapPath, status: b.currentClaudeAccount ?? currentClaudeAccount }); }
           catch {
             const notify = !binding.cswapNotice;
             await b.updateGeneration(binding, { cswapRetryAt: b.now() + 60000 });

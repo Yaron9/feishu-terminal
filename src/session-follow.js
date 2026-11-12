@@ -28,13 +28,16 @@ export class SessionFollow {
     const row = lookupCli(terminal), cwd = terminal.foreground?.cwd ?? terminal.foreground_cwd ?? terminal.cwd;
     if (!row || !cwd || /^hc:[^/]+\//.test(terminal.pane_id)) return { cli: row?.cli ?? null, cwd: cwd ?? null, sessionId: null, sessionVerified: false, probeCandidates: [] };
     const valid = id => typeof id === 'string' && /^[a-zA-Z0-9_-]+$/.test(id) ? id : null;
+    const pid = terminal.foreground?.pid ?? terminal.foreground_pid;
+    const processSession = row.cli === 'claude' ? await this.sessionIdOf(pid) : null;
     // Labels are written with the resume command before the process starts.
     let sessionId = valid(terminal.labels?.session);
     if (!sessionId) sessionId = resumeSessionId(row, terminal.foreground?.argv) ?? resumeSessionId(row, terminal.argv);
-    if (!sessionId && row.cli === 'claude') sessionId = await this.sessionIdOf(terminal.foreground?.pid ?? terminal.foreground_pid);
+    if (!sessionId) sessionId = processSession;
     const sessionVerified = Boolean(sessionId);
-    const pid = terminal.foreground?.pid ?? terminal.foreground_pid;
-    const claudeAccount = row.cli === 'claude' && sessionVerified ? (await claudeProcessConfig(pid, this)).account : null;
+    // A launch label alone does not prove which session a live account owns.
+    const claudeAccount = row.cli === 'claude' && processSession && processSession === sessionId
+      ? (await claudeProcessConfig(pid, this)).account : null;
     const probe = sessionId ? null : await row.probe({ home: this.home, cwd, startedAfterMs: terminal.created_ms ?? 0 });
     return { cli: row.cli, cwd, sessionId: sessionId ?? probe?.sessionId ?? null, sessionVerified, claudeAccount, sessionStartedAt: probe?.startedAt ?? null, probeCandidates: probe ? (probe.candidates ?? [probe]) : [] };
   }
@@ -76,6 +79,27 @@ export class SessionFollow {
     }
     return result;
   }
+  // Only per-process cswap profiles count. Session PID records are transient;
+  // callers persist the verified session/account association for later resume.
+  async liveCswapSessions() {
+    const result = [], seenPids = new Set();
+    const roots = await claudeConfigRoots({ home: this.home, files: this.files, strict: true });
+    for (const root of roots.slice(1)) {
+      let entries;
+      try { entries = await this.files.list(join(root, 'sessions')); }
+      catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+      for (const entry of entries.filter(e => /^\d+\.json$/.test(e.name))) {
+        const pid = Number(entry.name.slice(0, -5));
+        if (seenPids.has(pid)) continue;
+        try {
+          const { sessionId } = JSON.parse(await this.files.readFile(join(root, 'sessions', entry.name)));
+          const candidate = await this.process(pid, sessionId, false, true);
+          if (candidate?.claudeAccount) { result.push(candidate); seenPids.add(pid); }
+        } catch (error) { if (!['ENOENT', 'ESRCH'].includes(error.code)) throw error; }
+      }
+    }
+    return result.sort((a, b) => b.start - a.start || b.pid - a.pid);
+  }
   async sessionIdOf(pid) {
     try {
       if (!Number.isSafeInteger(pid) || pid <= 0) return null;
@@ -84,7 +108,7 @@ export class SessionFollow {
       return savedPid === pid && typeof sessionId === 'string' && /^[a-zA-Z0-9_-]+$/.test(sessionId) ? sessionId : null;
     } catch { return null; }
   }
-  async process(pid, sessionId, portable = true) {
+  async process(pid, sessionId, portable = true, strict = false) {
     try {
       if (!Number.isSafeInteger(pid) || pid <= 0 || typeof sessionId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(sessionId)) return null;
       const base = join(this.procRoot, String(pid));
@@ -102,7 +126,10 @@ export class SessionFollow {
       if (savedPid !== pid || savedId !== sessionId || (await this.read(join(base, 'comm'), 'utf8')).trim() !== 'claude') return null;
       if (await start() !== first || (await this.read(join(base, 'comm'), 'utf8')).trim() !== 'claude') return null;
       return { pid, start: first, sessionId, cli: 'claude', ...(account ? { claudeAccount: account } : {}), terminalId: env.HC_TERMINAL_ID ? `hc:${env.HC_TERMINAL_ID}` : env.HERDR_PANE_ID ?? null };
-    } catch { return portable ? (await this.hcCandidates(sessionId)).find(p => p.pid === pid) ?? null : null; }
+    } catch (error) {
+      if (strict && !['ENOENT', 'ESRCH'].includes(error.code)) throw error;
+      return portable ? (await this.hcCandidates(sessionId)).find(p => p.pid === pid) ?? null : null;
+    }
   }
   async candidates(sessionId) {
     const result = [], seenPids = new Set();
@@ -119,7 +146,9 @@ export class SessionFollow {
     for (const candidate of await this.hcCandidates(sessionId)) {
       if (!result.some(p => p.terminalId === candidate.terminalId || p.pid === candidate.pid)) result.push(candidate);
     }
-    return result.sort((a, b) => b.start - a.start || b.pid - a.pid);
+    const ordered = result.sort((a, b) => b.start - a.start || b.pid - a.pid);
+    if (this.onCandidates) await this.onCandidates(ordered);
+    return ordered;
   }
   terminal(candidate, terminals, backend) {
     // Remote terminals have remote /proc namespaces: never match local PIDs.

@@ -25,9 +25,9 @@ export async function claudeProcessConfig(pid, { home = homedir(), procRoot = '/
   } catch { return claudeConfigFromEnv({}, home); }
 }
 
-export async function claudeConfigRoots({ home = homedir(), files = localFiles({ home }) } = {}) {
+export async function claudeConfigRoots({ home = homedir(), files = localFiles({ home }), strict = false } = {}) {
   const root = join(home, '.local', 'share', 'claude-swap', 'sessions');
   let entries = [];
-  try { entries = await files.list(root); } catch { /* cswap is optional */ }
+  try { entries = await files.list(root); } catch (error) { if (strict && error.code !== 'ENOENT') throw error; }
   return [join(home, '.claude'), ...entries.filter(entry => entry.isDirectory && /^\d+-[^/\\]+$/.test(entry.name)).map(entry => join(root, entry.name))];
 }

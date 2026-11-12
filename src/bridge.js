@@ -24,7 +24,7 @@ import { paneLabel } from './panes.js';
 import { PanePicker } from './picker.js';
 import { detectMenu, sameMenu, sameMenuChoices, approvalContext, resumeWarnings, menuControls, menuPageSize } from './menus.js';
 import { lookupCli, CLI_TABLE, shellQuote } from './cli-table.js';
-import { currentClaudeAccount } from './claude-account.js';
+import { currentClaudeAccount, inheritedClaudeAccount } from './claude-account.js';
 import { modelKey, cleanModel, sameModel } from './group-model.js';
 import { matchMember } from './members.js';
 import { createUsageReader } from './usage.js';
@@ -59,6 +59,9 @@ export class Bridge {
     this.backend = bridgeBackend(backend, herdr, onError);
     this.sessionFollow = sessionFollow ?? new SessionFollow();
     this.sessionFollow.backend = this.backend;
+    this.sessionFollow.onCandidates = async candidates => {
+      if (this.config.claudeCswapPath) await this.recordCswapSessions(candidates);
+    };
     this.wake = new Wake(this, wakeOptions);
     this.audit = audit ?? (record => appendAudit(config.auditFile, record));
     this.deliveryChains = new Map(); this.deliveryEvents = new EventEmitter().setMaxListeners(0);
@@ -639,8 +642,18 @@ export class Bridge {
     }
     if (this.config.claudeCswapPath && /^\s*claude(?:\s|$)/i.test(action.text)) {
       let account;
-      try { account = await (this.currentClaudeAccount ?? currentClaudeAccount)(this.config.claudeCswapPath); }
-      catch { await this.feishu.reply(event.topicId, '无法读取当前 Claude 账号，未启动终端。'); return; }
+      try { account = await inheritedClaudeAccount({ sessionId, savedAccounts: this.store.data.claudeAccounts,
+        follow: this.sessionFollow, command: this.config.claudeCswapPath, status: this.currentClaudeAccount ?? currentClaudeAccount }); }
+      catch {
+        // A direct launch command is not a normal topic queue item. Persist it
+        // before reporting the failure so a restart cannot discard the input.
+        await this.store.transaction(data => {
+          const pending = data.pendingClaudeLaunches ??= [];
+          if (!pending.some(item => item.messageId === event.messageId)) pending.push({
+            chatId: event.chatId, topicId: event.topicId, messageId: event.messageId, text: action.text, at: this.now() });
+        });
+        await this.feishu.reply(event.topicId, '无法读取当前 Claude 账号；启动命令已保留，未启动终端，请稍后重试。'); return;
+      }
       if (sessionId && (await this.sessionFollow.candidates(sessionId)).length) {
         await this.feishu.reply(event.topicId, '该会话刚刚在其他终端启动；未新建终端，请在原话题继续。'); return;
       }
@@ -1701,9 +1714,29 @@ export class Bridge {
       }, `output:${binding.topicId}`)
     ))).then(() => this.reap.tick()).finally(() => { this.tickPending = false; });
   }
+  async recordCswapSessions(sessions = null) {
+    if (!sessions && typeof this.sessionFollow.liveCswapSessions !== 'function') return;
+    sessions ??= await this.sessionFollow.liveCswapSessions();
+    const newest = new Map();
+    for (const item of sessions) {
+      const id = item.sessionId;
+      if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(id) || ['__proto__', 'constructor', 'prototype'].includes(id) ||
+          !Number.isSafeInteger(item.claudeAccount) || item.claudeAccount < 1 || newest.has(id)) continue;
+      newest.set(id, item.claudeAccount);
+    }
+    if (![...newest].some(([id, account]) => this.store.data.claudeAccounts?.[id] !== account)) return;
+    await this.store.transaction(data => {
+      const accounts = data.claudeAccounts ??= {};
+      for (const [id, account] of newest) accounts[id] = account;
+    });
+  }
   async scanSessions() {
     if (this.now() - (this.lastSessionScan ?? -Infinity) < 1000) return;
     this.lastSessionScan = this.now();
+    if (this.config.claudeCswapPath && this.now() - (this.lastCswapAccountScan ?? -Infinity) >= 5000) {
+      this.lastCswapAccountScan = this.now();
+      try { await this.recordCswapSessions(); } catch { this.onError('cswap_session_scan_failed'); }
+    }
     for (const b of this.store.list().filter(b => this.registry.get(b.chatId) && (b.frozen || b.recoveryPending))) {
       await this.enqueue(() => this.enqueue(() => this.healBinding(b), `output:${b.topicId}`), b.topicId)
         .catch(() => this.onError('binding_recovery_failed'));
