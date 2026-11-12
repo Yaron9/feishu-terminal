@@ -29,7 +29,8 @@ export function turnChunks(items, previous, source, agent, status, inputs, input
     if (item.role === 'user') {
       finish();
       const index = echoIndex(item, inputs, now, terminalId, inputHash);
-      if (index !== -1) consumedInputs.push(inputs.splice(index, 1)[0].id);
+      let matchedInput;
+      if (index !== -1) { matchedInput = inputs.splice(index, 1)[0]; consumedInputs.push(matchedInput.id); }
       else {
         chunks.push({ card: userCard(item.text), uuid: randomUUID() });
         const timestamp = item.ts == null ? now : typeof item.ts === 'number' ? item.ts : Date.parse(item.ts);
@@ -37,12 +38,18 @@ export function turnChunks(items, previous, source, agent, status, inputs, input
           input.echoChecked = true; checkedInputs.push(input.id);
         }
       }
-      turn = freshTurn(source, agent, status); turn.userPrompt = true; dirty = true;
+      turn = freshTurn(source, agent, status); turn.userPrompt = true;
+      if (matchedInput?.id) turn.inputId = matchedInput.id;
+      dirty = true;
     } else if (['assistant', 'tool'].includes(item.role)) {
       if (!turn || turn.settled || turn.path !== source.path || turn.adapter !== source.key) {
         finish(); turn = freshTurn(source, agent, status);
       }
       if (item.role === 'assistant') {
+        // Preserve the assistant's own text and whitespace for the stream.
+        // Tool summaries remain separate controls, not invented reply prose.
+        turn.streamText = (turn.streamText ?? turn.text ?? '') + clean(item.text);
+        turn.fullText = (turn.fullText ?? turn.text ?? '') + clean(item.text);
         const text = turn.text + (turn.text ? '\n\n' : '') + clean(item.text);
         turn.truncated ||= Array.from(text).length > 1500;
         turn.text = bounded(text);

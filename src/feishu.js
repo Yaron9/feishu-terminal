@@ -100,6 +100,27 @@ export class Feishu {
   patch(messageId, card) {
     return this.api(() => this.client.im.message.patch({ path: { message_id: messageId }, data: { content: JSON.stringify(card) } }));
   }
+  async streamCreate(card) {
+    const data = await this.api(() => this.client.request({ method: 'POST', url: '/open-apis/cardkit/v1/cards',
+      data: { type: 'card_json', data: JSON.stringify(card) } }));
+    if (!data?.card_id) throw new FeishuError('missing_card_id');
+    return data.card_id;
+  }
+  streamSend(topicId, cardId, uuid) {
+    return this.reply(topicId, { type: 'card', data: { card_id: cardId } }, 'interactive', uuid);
+  }
+  streamContent(cardId, elementId, content, sequence, uuid) {
+    return this.api(() => this.client.request({ method: 'PUT',
+      url: `/open-apis/cardkit/v1/cards/${encodeURIComponent(cardId)}/elements/${encodeURIComponent(elementId)}/content`,
+      data: { content, sequence, uuid } }));
+  }
+  streamSettings(cardId, streaming, sequence, uuid) {
+    return this.api(() => this.client.request({ method: 'PATCH',
+      url: `/open-apis/cardkit/v1/cards/${encodeURIComponent(cardId)}/settings`,
+      data: { settings: JSON.stringify({ config: { streaming_mode: streaming } }), sequence, uuid } }));
+  }
+  streamOpen(cardId, sequence, uuid) { return this.streamSettings(cardId, true, sequence, uuid); }
+  streamClose(cardId, sequence, uuid) { return this.streamSettings(cardId, false, sequence, uuid); }
   async getMessage(messageId) {
     const data = await this.api(() => this.client.im.message.get({ path: { message_id: messageId } }));
     const message = data?.items?.find(item => item.message_id === messageId);

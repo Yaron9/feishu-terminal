@@ -21,5 +21,13 @@ export function bridgeTransport(transport) {
     reply: (topicId, content, type, uuid) => transport.reply(topicId, markCard(content), type, uuid),
     patch: (id, card) => transport.patch(id, markCard(card)),
     getMessage: id => transport.getMessage(id),
+    ...(typeof transport.streamCreate === 'function' && typeof transport.streamSend === 'function' &&
+      typeof transport.streamContent === 'function' && typeof transport.streamOpen === 'function' && typeof transport.streamClose === 'function' ? {
+        streamCreate: card => transport.streamCreate(markCard(card)),
+        streamSend: (topicId, cardId, uuid) => transport.streamSend(topicId, cardId, uuid),
+        streamContent: (cardId, elementId, content, sequence, uuid) => transport.streamContent(cardId, elementId, content, sequence, uuid),
+        streamOpen: (cardId, sequence, uuid) => transport.streamOpen(cardId, sequence, uuid),
+        streamClose: (cardId, sequence, uuid) => transport.streamClose(cardId, sequence, uuid),
+      } : {}),
   };
 }

@@ -1,0 +1,91 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { legacyHarness, message } from './helpers.js';
+
+async function fixture(t) {
+  const records=[];
+  const adapter={locate:async()=> 'turns.jsonl', read:async(_path,cursor)=>({cursor:{offset:records.length},items:cursor?.atEnd?[]:records.slice(cursor?.offset??0)})};
+  const h=await legacyHarness(t,{adapters:{claude:adapter}}), pane=h.fake.create();pane.agent='claude';pane.agent_status='idle';
+  const created=[],updates=[],closed=[];let seq=0;
+  Object.assign(h.feishu,{
+    async streamCreate(card){const id=`entity-${++seq}`;created.push({id,card});return id;},
+    async streamSend(topic,id,uuid){return `message-${id}`;},
+    async streamContent(id,element,content,sequence,uuid){updates.push({id,element,content,sequence,uuid});},
+    async streamOpen(id,sequence,uuid){},
+    async streamClose(id,sequence,uuid){closed.push({id,sequence,uuid});},
+  });
+  await h.bridge.handle(message('/t open w1:p1','open'));
+  const binding=()=>h.store.forPane('w1:p1');
+  const poll=async(ms=0)=>{h.advance(ms);h.bridge.state(binding()).dirty=true;await h.bridge.tick();};
+  return {h,pane,records,binding,poll,created,updates,closed};
+}
+
+test('rapid consecutive inputs each get their own card without previous-turn text',async t=>{
+  const f=await fixture(t),topic=f.binding().topicId;
+  await f.h.bridge.handle(message('question one','m1',topic));
+  await f.h.bridge.handle(message('question two','m2',topic));
+  assert.equal(f.created.length,2,'placeholders are created immediately for both inputs');
+  f.records.push({role:'user',text:'question one'},{role:'assistant',text:'FIRST ANSWER'},
+    {role:'user',text:'question two'},{role:'assistant',text:'SECOND ANSWER'});
+  await f.poll();await f.poll(2500);await f.poll(2500);
+  const first=f.updates.find(x=>x.content==='FIRST ANSWER'),second=f.updates.find(x=>x.content==='SECOND ANSWER');
+  assert.ok(first);assert.ok(second);assert.notEqual(first.id,second.id);
+  assert.ok(!f.updates.some(x=>x.id===second.id&&x.content.includes('FIRST ANSWER')));
+});
+
+test('a slow session-follow scan does not block another topic output',async t=>{
+  const f=await fixture(t),topic=f.binding().topicId;let release,timer;
+  const gate=new Promise(resolve=>{release=resolve});
+  f.h.bridge.scanSessions=async()=>gate;
+  try {
+    await f.h.bridge.handle(message('scan test','scan',topic));
+    f.records.push({role:'user',text:'scan test'},{role:'assistant',text:'prompt output'});
+    f.h.bridge.state(f.binding()).dirty = true;
+    await Promise.race([f.h.bridge.tick({ waitForScan: false }),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('scan blocked output')),15000);})]);
+    assert.ok(f.updates.some(x=>x.content==='prompt output'));
+  } finally { clearTimeout(timer); release(); }
+});
+
+test('new terminal screen output streams before the transcript without showing old output',async t=>{
+  const f=await fixture(t),topic=f.binding().topicId;
+  f.pane.visible='❯ prior prompt\n● OLD ANSWER\n❯';
+  await f.h.bridge.handle(message('new prompt','screen-stream',topic));
+  f.pane.agent_status='working';f.pane.visible='❯ prior prompt\n● OLD ANSWER\n❯ new prompt\n● New partial';
+  f.records.push({role:'user',text:'new prompt'});await f.poll(250);
+  const first=f.updates.find(x=>x.content==='New partial');assert.ok(first);
+  f.pane.visible='❯ prior prompt\n● OLD ANSWER\n❯ new prompt\n● New partial answer';await f.poll(250);
+  assert.ok(f.updates.some(x=>x.id===first.id&&x.content==='New partial answer'));
+  assert.ok(!f.updates.some(x=>x.id===first.id&&x.content.includes('OLD ANSWER')));
+});
+
+test('a menu closes the stream and patches controls on the same card',async t=>{
+  const f=await fixture(t),topic=f.binding().topicId;
+  await f.h.bridge.handle(message('menu prompt','menu',topic));
+  f.records.push({role:'user',text:'menu prompt'},{role:'assistant',text:'Current answer'});await f.poll();
+  const streamId=f.binding().cardId;
+  f.pane.agent_status='blocked';f.pane.visible='Select an option\n> Choice A\n  Choice B\nEsc to cancel';
+  await f.poll(2500);
+  assert.equal(f.binding().cardId,streamId);assert.ok(f.closed.length>=1);
+  const patches=f.h.feishu.calls.filter(c=>c.type==='patch'&&c.id===streamId);
+  assert.ok(patches.length>0);assert.ok(JSON.stringify(patches.at(-1).card).includes('Choice A'));
+});
+
+test('timing telemetry contains phases and random trace IDs but no message content',async t=>{
+  const f=await fixture(t),topic=f.binding().topicId,events=[];
+  f.h.bridge.timing = event => events.push(event);
+  await f.h.bridge.handle(message('private synthetic prompt','timing',topic));
+  f.records.push({role:'user',text:'private synthetic prompt'},{role:'assistant',text:'private synthetic response'});
+  await f.poll();await f.poll(2500);
+  assert.ok(events.some(e=>e.phase==='event_received'));assert.ok(events.some(e=>e.phase==='input_written'));
+  assert.ok(events.some(e=>e.phase==='card_created'));assert.ok(events.some(e=>e.phase==='card_updated'));
+  assert.ok(!JSON.stringify(events).includes('private synthetic'));
+  assert.equal(new Set(events.map(e=>e.trace)).size,1);
+});
+
+test('stream updates keep the current turn on one card and preserve a long answer over continuation cards',async t=>{
+  const f=await fixture(t),topic=f.binding().topicId,text='汉🙂a'.repeat(1000);
+  await f.h.bridge.handle(message('long answer','long',topic));
+  f.records.push({role:'user',text:'long answer'},{role:'assistant',text});
+  await f.poll();await f.poll(2500);
+  assert.ok(f.created.length>1);assert.equal(f.updates.map(x=>x.content).join(''),text);
+});

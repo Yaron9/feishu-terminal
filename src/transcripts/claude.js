@@ -9,7 +9,7 @@ import { readJsonl } from './jsonl.js';
 import { emptyBackground, trackBackground, stopBackground } from './background.js';
 
 export const projectDirectory = cwd => cwd.replace(/[^a-zA-Z0-9]/g, '-');
-const realText = text => String(text).replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, '').trim();
+const realText = text => String(text).replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, '');
 const command = text => /^\s*(?:<\/?(?:command-name|command-message|command-args|local-command|local-command-stdout|local-command-caveat|task-notification)\b|\[Request interrupted by user)/i.test(text);
 
 export function claudeItems(record, offset = 0) {

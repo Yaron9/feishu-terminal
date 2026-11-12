@@ -8,6 +8,8 @@ import { EventEmitter } from 'node:events';
 import { route, validKeys } from './router.js';
 import { clean, screenCard, screenText, newOutput, splitText, stripChrome, outputCard, turnCard, userCard, menuCard, menuElements, withSessionHeader, engineCard, engineResultCard } from './render.js';
 import { turnChunks, turnSignature, freshTurn } from './turns.js';
+import { StreamTurns } from './stream-turn.js';
+import { screenPromptCount, claudeScreenOutput } from './screen-stream.js';
 import { inputHash, normalizeInput } from './input-echo.js';
 import { transcriptAdapters } from './transcripts/index.js';
 import { hcFiles } from './transcripts/files.js';
@@ -50,7 +52,7 @@ const selectedMenuSignature = menu => JSON.stringify([menu.kind, menu.title, men
   menu.items.map(item => item.label.replace(/^\d+\s*(?:s|m|h|d|seconds?|minutes?|hours?|days?)\s+ago\b/i, '<age>'))]);
 
 export class Bridge {
-  constructor({ backend, herdr, feishu, store, config, now = Date.now, audit, onError = () => {}, onTerminal, adapters, sessionFollow, registry, wakeOptions, reapOptions, usageReader, statusReader, readUsage }) {
+  constructor({ backend, herdr, feishu, store, config, now = Date.now, audit, onError = () => {}, onTerminal, adapters, sessionFollow, registry, wakeOptions, reapOptions, usageReader, statusReader, readUsage, timing }) {
     Object.assign(this, { herdr, feishu, store, config, now, onError, onTerminal });
     this.readUsage = usageReader ?? readUsage ?? createUsageReader();
     this.readStatus = statusReader ?? createStatusReader(this.readUsage);
@@ -60,6 +62,9 @@ export class Bridge {
     this.wake = new Wake(this, wakeOptions);
     this.audit = audit ?? (record => appendAudit(config.auditFile, record));
     this.deliveryChains = new Map(); this.deliveryEvents = new EventEmitter().setMaxListeners(0);
+    this.streamTurns = new StreamTurns(this);
+    this.timing = typeof timing === 'function' ? timing : null;
+    this.timingQueues = new Map(); this.timingInputs = new Map();
     this.queues = new Map(); this.runtime = new Map(); this.pendingInputs = new Map(); this.stopped = false;
     this.followBoundWarnings = new Set();
     this.reap = new Reap(this, reapOptions);
@@ -68,6 +73,35 @@ export class Bridge {
     this.tree = new TerminalTree(this);
     this.adapters = adapters ?? this.createAdapters();
   }
+  // Timings use random local trace IDs only; no topic, message or text is logged.
+  traceEvent(event, receivedAt) {
+    if (!this.timing || event.kind !== 'message' || event.senderType !== 'user' || !event.topicId || typeof event.text !== 'string' ||
+        route(event.text, true).type !== 'input') return;
+    const group = this.registry.get(event.chatId);
+    if (!group || !isSystemOperator(event, group, this.registry, this.config)) return;
+    const pending = this.timingQueues.get(event.topicId) ?? [];
+    const trace = { id: randomUUID(), receivedAt };
+    pending.push(trace); if (pending.length > 20) pending.shift();
+    this.timingQueues.set(event.topicId, pending);
+    this.emitTiming(trace, 'event_received');
+  }
+  traceInput(topicId, inputId) {
+    if (!this.timing) return;
+    const pending = this.timingQueues.get(topicId) ?? [];
+    while (pending.length && this.now() - pending[0].receivedAt > 300000) pending.shift();
+    const trace = pending.shift();
+    if (pending.length) this.timingQueues.set(topicId, pending); else this.timingQueues.delete(topicId);
+    if (trace) {
+      this.timingInputs.set(inputId, trace);
+      if (this.timingInputs.size > 1000) this.timingInputs.delete(this.timingInputs.keys().next().value);
+    }
+  }
+  emitTiming(trace, phase) {
+    if (!trace || !this.timing) return;
+    try { this.timing({ trace: trace.id, phase, at: new Date(this.now()).toISOString(), elapsedMs: this.now() - trace.receivedAt }); }
+    catch { /* telemetry must not affect a user turn */ }
+  }
+  tracePhase(inputId, phase) { this.emitTiming(this.timingInputs.get(inputId), phase); }
   // Creation notifications must never delay or fail a message turn. Do not
   // log callback messages: hosts may include sensitive terminal data.
   notifyTerminal(binding, pane) {
@@ -335,10 +369,11 @@ export class Bridge {
     }
     this.starting = false;
     this.resubscribe();
-    if (timers) this.timer = setInterval(() => { this.tick().catch(() => {}); }, 250);
+    if (timers) this.timer = setInterval(() => { this.tick({ waitForScan: false }).catch(() => {}); }, 250);
   }
   async stop() {
     this.stopped = true; clearInterval(this.timer); this.unsubscribe?.();
+    await this.sessionScanPending?.catch(() => {});
     await this.queue; await this.backend.dispose();
   }
   resubscribe() {
@@ -403,9 +438,10 @@ export class Bridge {
     };
   }
   async accept(event) {
-    const release = this.trackInput(event);
+    const receivedAt = this.now(), release = this.trackInput(event);
     try {
       if (await this.claimEvent(event)) {
+        this.traceEvent(event, receivedAt);
         this.enqueue(() => this.receive(event), event.key?.startsWith('picker:') ? 'picker' : event.topicId)
           .finally(release).catch(() => {});
         return;
@@ -414,9 +450,9 @@ export class Bridge {
     release();
   }
   async handle(event) {
-    const release = this.trackInput(event);
+    const receivedAt = this.now(), release = this.trackInput(event);
     try {
-      if (await this.claimEvent(event)) return await this.enqueue(() => this.receive(event), event.key?.startsWith('picker:') ? 'picker' : event.topicId);
+      if (await this.claimEvent(event)) { this.traceEvent(event, receivedAt); return await this.enqueue(() => this.receive(event), event.key?.startsWith('picker:') ? 'picker' : event.topicId); }
     } finally { release(); }
   }
   async refuse(event) {
@@ -1119,6 +1155,11 @@ export class Bridge {
     const inputs = (current.sentInputs ?? []).filter(item => item.expires > this.now());
     const { chunks, consumedInputs, checkedInputs } = turnChunks(items, current.turn, source,
       this.agentName(source.key), state.status, inputs, text => this.inputHash(text), { now: this.now(), terminalId: current.identity.terminalId });
+    for (const chunk of chunks) if (chunk.turn?.inputId && chunk.turn.streamText) {
+      const trace = this.timingInputs.get(chunk.turn.inputId);
+      if (trace && !trace.transcriptSeen) { trace.transcriptSeen = true; this.emitTiming(trace, 'first_transcript_output'); }
+      if (state.streamScreen?.inputId === chunk.turn.inputId) state.streamScreen = null;
+    }
     if (!current.turn && !chunks.some(chunk => chunk.turn) && cursor.background?.running?.length) {
       const turn = freshTurn(source, this.agentName(source.key), state.status);
       if (['idle', 'done'].includes(state.status)) { turn.settled = true; turn.status = 'idle'; }
@@ -1350,11 +1391,23 @@ export class Bridge {
     const survey = detectMenu(inputScreen.text, { cli: agent?.agent ?? binding.cli });
     if (survey.dismissKey) await this.writeInput(binding, 'keys', { keys: [survey.dismissKey] });
     const inputId = await this.rememberInput(binding, text);
+    if (this.streamTurns.available() && state.transcriptSource && (agent?.agent ?? binding.cli) === 'claude') {
+      state.streamScreen = { inputId, prefix: normalizeInput(text).slice(0, 64), startedAt: this.now(),
+        beforeCount: screenPromptCount(inputScreen.text, normalizeInput(text).slice(0, 64)), text: '' };
+    }
+    this.traceInput(binding.topicId, inputId);
     if (claim) await claim();
     else await this.store.update(binding.chatId, binding.topicId, { needs_check: true });
     try {
       await this.backend.sendText(binding.paneId, text, { submit: true, beforeSubmit: () => this.verify(binding) });
+      this.tracePhase(inputId, 'input_written');
       await this.updateGeneration(binding, { needs_check: false });
+      if (this.streamTurns.available() && state.transcriptSource && ['claude', 'codex', 'pi'].includes(agent?.agent ?? binding.cli) && !state.menu?.kind) {
+        try {
+          await this.updateGeneration(binding, { streamInputId: inputId });
+          await this.enqueue(() => this.streamTurns.start(binding, inputId, this.agentName(agent?.agent ?? binding.cli)), `card:${binding.topicId}`);
+        } catch { this.onError('stream_card_start_failed'); }
+      }
     } catch (error) {
       if (['connection_error', 'connection_closed', 'timeout'].includes(error.code)) error.inputId = inputId;
       if (!['agent_blocked', 'blocked'].includes(error.code)) throw error;
@@ -1614,7 +1667,7 @@ export class Bridge {
     await this.button({ ...event, kind: 'button', messageId: current.menuCardId, nonce: current.menuNonce, key }, current);
     return true;
   }
-  tick() {
+  tick({ waitForScan = true } = {}) {
     if (this.tickPending || this.stopped) return Promise.resolve();
     this.deliveryEvents.emit('tick');
     this.tickPending = true;
@@ -1625,14 +1678,23 @@ export class Bridge {
         const topics = new Set(this.store.list().map(b => b.topicId));
         for (const id of this.runtime.keys()) if (!topics.has(id)) this.runtime.delete(id);
       }
-      await this.scanSessions();
+      // Following other sessions may require many backend calls. Keep one
+      // scan in flight, but do not hold every topic's output behind it.
+      if (!this.sessionScanPending) {
+        const scan = this.scanSessions().catch(() => { try { this.onError('session_scan_failed'); } catch {} });
+        this.sessionScanPending = scan;
+        scan.then(() => { if (this.sessionScanPending === scan) this.sessionScanPending = null; });
+      }
+      if (waitForScan) await this.sessionScanPending;
       await this.tree.tick();
     })().then(() => Promise.all(this.store.list().filter(b => this.registry.get(b.chatId) && !b.frozen && this.state(b).verified).map(binding =>
       this.enqueue(async () => {
         if (!this.store.binding(binding.chatId, binding.topicId)) return;
         const state = this.state(binding);
         try {
-          if (state.dirty || this.now() - state.lastRead >= 1000) await this.refresh(binding, false, false, true);
+          const interval = state.streamScreen && this.streamTurns.available() && this.now() - state.streamScreen.startedAt < 120000 &&
+            (['working', 'blocked'].includes(state.status) || !binding.inputTranscriptSeen) ? 250 : 1000;
+          if (state.dirty || this.now() - state.lastRead >= interval) await this.refresh(binding, false, false, true);
         } catch (error) { this.reportFailure('output_refresh_failed', error); }
         try { await this.flush(binding); } catch (error) { this.reportFailure('output_flush_failed', error); }
         try { await this.refreshCard(binding); } catch (error) { this.reportFailure('card_refresh_failed', error); }
@@ -1817,6 +1879,16 @@ export class Bridge {
         ((menu.kind || state.menu?.kind) && menuSignature !== state.menuSignature))) state.forceTurnCard = true;
     state.menu = menu; state.menuSignature = menuSignature;
     state.visible = visible.text; state.nextSignature = signature;
+    const screenStream = state.streamScreen, latest = this.store.binding(binding.chatId, binding.topicId);
+    if (screenStream && this.streamTurns.available() && !menu.kind && ['working', 'blocked'].includes(state.status) &&
+        latest?.streamInputId === screenStream.inputId && !(latest.turn?.inputId === screenStream.inputId && latest.turn.streamText)) {
+      const text = claudeScreenOutput(visible.text, screenStream.prefix, screenStream.beforeCount);
+      if (text && text.startsWith(screenStream.text) && text !== screenStream.text) {
+        if (!screenStream.text) this.tracePhase(screenStream.inputId, 'first_screen_output');
+        await this.enqueue(() => this.streamTurns.preview(binding, screenStream.inputId, text, this.agentName('claude')), `card:${binding.topicId}`);
+        screenStream.text = text;
+      }
+    }
     if (state.transcriptSource && force) state.forceTurnCard = true;
     if (!deferCard) await this.refreshCard(binding);
   }
@@ -1838,9 +1910,19 @@ export class Bridge {
   }
   interactionCard(binding, pane, nonce, resume, tip = '') {
     const state = this.state(binding);
-    if (this.turnMode(binding) && binding.turn && !this.screenFallback(binding) && !(state.menu?.kind && !binding.inputTranscriptSeen && binding.inputInteraction)) return this.sessionCard(turnCard({
-      turn: binding.turn, tip, topicId: binding.topicId, nonce, screen: state.menu?.kind ? '' : state.visible,
-      suppressMenu: true, ...(resume ? { note: '📍 已从终端列表恢复' } : {}) }), binding);
+    const liveStream = binding.streamInputId && binding.streamTurns?.[binding.streamInputId];
+    if (state.menu?.kind && liveStream?.parts?.length) {
+      const part = liveStream.parts.at(-1), matched = binding.turn?.inputId === binding.streamInputId;
+      const turn = { ...(matched ? binding.turn : {}), agent: this.agentName(state.agent ?? binding.cli),
+        adapter: state.agent ?? binding.cli, status: 'blocked', settled: false, text: part.text ?? '', truncated: false };
+      return this.sessionCard(turnCard({ turn, raw: true, topicId: binding.topicId, nonce, screen: '', suppressMenu: true, tip }), binding);
+    }
+    if (this.turnMode(binding) && binding.turn && !this.screenFallback(binding) && !(state.menu?.kind && !binding.inputTranscriptSeen && binding.inputInteraction)) {
+      const streamed = binding.streamActiveKey && binding.streamTurns?.[binding.streamActiveKey]?.turnId === binding.turn.id;
+      const turn = streamed ? { ...binding.turn, text: binding.streamLastText ?? '', truncated: false } : binding.turn;
+      return this.sessionCard(turnCard({ turn, raw: Boolean(streamed), tip, topicId: binding.topicId, nonce, screen: state.menu?.kind ? '' : state.visible,
+        suppressMenu: true, ...(resume ? { note: '📍 已从终端列表恢复' } : {}) }), binding);
+    }
     if (this.screenFallback(binding)) {
       const row = lookupCli(pane), lines = stripChrome(state.visible).split('\n').filter(line => line.trim() && !(row?.footerPatterns ?? []).some(pattern => pattern.test(line)));
       const counts = new Map();
@@ -2074,12 +2156,24 @@ export class Bridge {
     if (!this.sameGeneration(binding, current)) return;
     binding = current;
     if (!binding || binding.frozen || !state.verified) return;
+    if (this.streamTurns.available() && !state.menu?.kind && !binding.pendingCard) {
+      if (binding.streamInputId && binding.turn?.inputId !== binding.streamInputId) return;
+      const key = binding.turn?.inputId ?? (binding.turn?.id ? `turn:${binding.turn.id}` : null);
+      if (key && binding.streamTurns?.[key] && binding.turn.status !== 'blocked') {
+        await this.streamTurns.publish(binding, binding.turn); return;
+      }
+    }
+    const originalForcedCard = state.forceCurrentCard;
+    if (state.menu?.kind && this.streamTurns.available()) {
+      const key = binding.streamInputId && binding.streamTurns?.[binding.streamInputId] ? binding.streamInputId : binding.streamActiveKey;
+      if (key) state.forceCurrentCard = await this.streamTurns.suspend(binding, key) ?? originalForcedCard;
+    }
     try { await this.publishMenuCard(binding); }
     catch (error) {
       if (state.menu?.kind) throw error;
       // Retirement of a vanished menu must never gate transcript delivery.
       this.reportFailure('menu_card_refresh_failed', error);
-    }
+    } finally { state.forceCurrentCard = originalForcedCard; }
     binding = this.store.binding(binding.chatId, binding.topicId);
     // The inline menu publication already includes the interaction body.
     if (state.menu?.kind && binding.menuCardId === binding.cardId && !binding.pendingCard) return;
@@ -2294,6 +2388,19 @@ export class Bridge {
   async publishTurn(binding, turn) {
     let current = this.store.binding(binding.chatId, binding.topicId);
     if (!this.sameGeneration(binding, current) || current.frozen) return false;
+    if (this.streamTurns.available() && !current.pendingCard && !this.state(binding).menu?.kind &&
+        ['claude', 'codex', 'pi'].includes(turn.adapter) && turn.status === 'blocked') {
+      if (!await this.updateGeneration(binding, { turn })) return false;
+      if (!await this.streamTurns.publish(binding, turn)) return false;
+      this.state(binding).forceTurnCard = true;
+      current = this.store.binding(binding.chatId, binding.topicId);
+    }
+    if (this.streamTurns.available() && !current.pendingCard && !this.state(binding).menu?.kind &&
+        ['claude', 'codex', 'pi'].includes(turn.adapter) && turn.status !== 'blocked') {
+      if (current.turn?.id !== turn.id || turnSignature(current.turn) !== turnSignature(turn))
+        if (!await this.updateGeneration(binding, { turn })) return false;
+      return this.streamTurns.publish(binding, turn);
+    }
     if (current.pendingCard) {
       await this.publishCard(current);
       current = this.store.binding(binding.chatId, binding.topicId);

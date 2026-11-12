@@ -147,11 +147,13 @@ function menuPrompt(menu, menuUI, agent = 'Claude') {
     '\n' + accent('点选项按钮即可选择，无需输入文字。') + warning);
 }
 
-export function turnCard({ turn, topicId, nonce, note, screen = '', menuUI, suppressMenu = false, tip = '' }) {
+export function turnCard({ turn, topicId, nonce, note, screen = '', menuUI, suppressMenu = false, tip = '', raw = false }) {
   const menu = detectMenu(suppressMenu ? '' : screen, { status: turn.status, cli: turn.adapter });
   if (menu.kind) return menuCard({ menu, topicId, nonce, menuUI });
-  const preview = stripChrome(turn.text);
-  const elements = [markdown((turn.truncated || Array.from(preview).length > 1500 ? accent(CLIPPED) + '\n\n' : '') + prose(tail(preview, 1500) || (turn.settled ? '（本轮结束）' : '（等待回复）')))];
+  const preview = raw ? clean(turn.text) : stripChrome(turn.text);
+  const output = markdown((turn.truncated || Array.from(preview).length > 1500 ? accent(CLIPPED) + '\n\n' : '') + prose(tail(preview, 1500) || (turn.settled ? '（本轮结束）' : '（等待回复）')));
+  if (raw) output.element_id = 'ft_output';
+  const elements = [output];
   if (turn.toolCount) elements.push({ tag: 'collapsible_panel', expanded: false,
     header: { title: { tag: 'plain_text', content: `🔧 工具调用 (${turn.toolCount})` } },
     elements: [markdown((turn.toolsTruncated ? accent('工具较多，仅显示末尾') + '\n\n' : '') + accent(tail(turn.tools, 1500)))] });

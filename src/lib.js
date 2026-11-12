@@ -18,7 +18,7 @@ export { createBackends } from './backends/index.js';
  * @returns {{start: Function, handle: (rawEvent: Object) => Promise<boolean>, stop: Function, accept: Function,
  * topics: () => Promise<Object[]>, open: (topicId: string) => Promise<{paneId: string}>}}
  */
-export function createBridge({ config, transport, registry, backends, storeFile, auditFile, log = () => {}, clock = Date.now, usageReader, statusReader, onTerminal }) {
+export function createBridge({ config, transport, registry, backends, storeFile, auditFile, log = () => {}, clock = Date.now, usageReader, statusReader, onTerminal, timing }) {
   if (!storeFile || !auditFile || !backends || !registry) throw new TypeError('storeFile, auditFile, backends and registry are required');
   const edge = bridgeTransport(transport);
   let core, starting, stopping, stopped = false;
@@ -39,7 +39,7 @@ export function createBridge({ config, transport, registry, backends, storeFile,
       return starting ??= (async () => {
         const store = await new Store(storeFile, { now: clock }).load();
         core = new Bridge({ config: { ...config, auditFile }, registry, backend: backends,
-          feishu: edge, store, now: clock, onError: log, usageReader, statusReader, onTerminal });
+          feishu: edge, store, now: clock, onError: log, usageReader, statusReader, onTerminal, timing });
         await core.start(options);
       })();
     },

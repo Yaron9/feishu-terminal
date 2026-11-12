@@ -58,7 +58,8 @@ async function main() {
   const statusReader = createStatusReader(usageReader, () => monitoring);
   // The standalone host may run long-lived commander sessions.
   bridge = createBridge({ reapOptions: { reapCreated: false }, config, transport, registry: createConfigRegistry(config), backends: backend,
-    storeFile: config.stateFile, auditFile: config.auditFile, log: code => console.error(code), usageReader, statusReader });
+    storeFile: config.stateFile, auditFile: config.auditFile, log: code => console.error(code), usageReader, statusReader,
+    timing: event => console.log('turn_timing ' + JSON.stringify(event)) });
   await bridge.start();
   await transport.start(raw => bridge.accept(raw), code => console.error(code), { rawEvents: true });
   if (monitoring) {

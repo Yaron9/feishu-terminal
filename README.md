@@ -273,6 +273,8 @@ Registry groups may provide `isOperator(openId) => boolean` to decide operator a
 
 Linux 独立版发现 `~/.local/bin/cswap` 时，Claude 启动和续接使用 `cswap status` 的当前账号并通过 `cswap run` 启动；`FEISHU_CSWAP_PATH` 可指定绝对路径。当前账号不可读取或未登录时保留消息并提示，不自动登录或切换账号。已经运行的会话优先复用原终端；发现多个 Claude 进程使用同一会话时仅提示，不自动结束进程。
 
+飞书应用具备 `cardkit:card:write` 权限时，独立版对每次输入创建独立流式卡，按新增内容更新；长内容按顺序续卡，网络不确定时复用请求标识。屏幕预览仅在识别到本次新出现的输入和回复边界时启用；无法可靠识别时等待会话记录。可交互的菜单先结束流式模式，再在同一卡片显示控件。`turn_timing` 日志只包含随机追踪号、阶段及时间，不记录消息正文或账号标识。
+
 群配置可选 `defaultModels: { codex: { model: 'example-model', effort: 'high' } }`，顶层配置也可提供默认值，群配置优先。
 模型名、可选 provider 和 effort 均须为安全的标识符。已有话题恢复时优先使用该话题实际使用的模型，否则使用群默认模型；
 新话题首次启动优先使用该群该引擎最近一次观察到的模型，其次才使用群默认模型。未配置时保留 CLI 自身默认值，
