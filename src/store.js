@@ -51,8 +51,14 @@ export class Store {
     return this;
   }
   list() { return structuredClone(this.data.bindings); }
-  binding(chatId, topicId) { return this.list().find(b => b.chatId === chatId && b.topicId === topicId); }
-  forPane(paneId) { return this.list().find(b => b.paneId === paneId); }
+  binding(chatId, topicId) {
+    const binding = this.data.bindings.find(b => b.chatId === chatId && b.topicId === topicId);
+    return binding ? structuredClone(binding) : undefined;
+  }
+  forPane(paneId) {
+    const binding = this.data.bindings.find(b => b.paneId === paneId);
+    return binding ? structuredClone(binding) : undefined;
+  }
   transaction(change) {
     const result = this.queue.then(async () => {
       const next = structuredClone(this.data);
