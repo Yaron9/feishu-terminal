@@ -33,6 +33,24 @@ test('rapid consecutive inputs each get their own card without previous-turn tex
   assert.ok(!f.updates.some(x=>x.id===second.id&&x.content.includes('FIRST ANSWER')));
 });
 
+test('one hey after a completed turn never streams rewrapped old screen content',async t=>{
+  const f=await fixture(t),topic=f.binding().topicId;
+  f.pane.visible='OLD RESPONSE UNWRAPPED\n❯';
+  await f.h.bridge.handle(message('earlier question','single-prior',topic));
+  f.records.push({role:'user',text:'earlier question'},{role:'assistant',text:'OLD RESPONSE UNWRAPPED'});
+  await f.poll();await f.poll(2500);await f.poll(2500);
+  const prior=f.binding().streamTurns['single-prior']?.parts?.[0] ?? Object.values(f.binding().streamTurns??{}).at(-1)?.parts?.[0];
+  assert.ok(prior);assert.ok(f.binding().turn?.text?.includes('OLD RESPONSE'));
+  f.pane.visible='OLD RESPONSE UNWRAPPED\n❯';f.pane.agent_status='idle';
+  await f.h.bridge.handle(message('hey','single-hey',topic));
+  f.pane.visible='OLD RESPONSE\nUNWRAPPED\n❯ hey\nThinking…';f.pane.agent_status='working';
+  await f.poll(3000);await f.poll(2000);
+  const newest=f.created.at(-1);assert.notEqual(newest.id,prior.entityId);
+  assert.ok(!f.updates.some(x=>x.id===newest.id&&x.content.includes('OLD RESPONSE')));
+  f.records.push({role:'user',text:'hey'},{role:'assistant',text:'NEW RESPONSE'});await f.poll(2500);
+  assert.ok(f.updates.some(x=>x.id===newest.id&&x.content==='NEW RESPONSE'));
+});
+
 test('a slow session-follow scan does not block another topic output',async t=>{
   const f=await fixture(t),topic=f.binding().topicId;let release,timer;
   const gate=new Promise(resolve=>{release=resolve});
@@ -77,7 +95,8 @@ test('timing telemetry contains phases and random trace IDs but no message conte
   f.records.push({role:'user',text:'private synthetic prompt'},{role:'assistant',text:'private synthetic response'});
   await f.poll();await f.poll(2500);
   assert.ok(events.some(e=>e.phase==='event_received'));assert.ok(events.some(e=>e.phase==='input_written'));
-  assert.ok(events.some(e=>e.phase==='card_created'));assert.ok(events.some(e=>e.phase==='card_updated'));
+  for (const phase of ['card_entity_request','card_entity_created','card_send_request','card_send_completed','card_created','card_updated'])
+    assert.ok(events.some(e=>e.phase===phase), phase);
   assert.ok(!JSON.stringify(events).includes('private synthetic'));
   assert.equal(new Set(events.map(e=>e.trace)).size,1);
 });

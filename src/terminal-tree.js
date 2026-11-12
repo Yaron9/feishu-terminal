@@ -28,11 +28,15 @@ export class TerminalTree {
       parentTitle: b.sessionIdentity(parent).title, name: cleanTitle(pane.name), createdAt: pane.created_ms ?? b.now(),
       navNonce: randomUUID(), status: 'unknown', notices: [] };
   }
-  parent(binding) {
+  parent(binding, bindings = null) {
     const b = this.bridge, relation = binding.tree;
     if (!relation) return null;
-    return b.store.list().find(parent => parent.chatId === binding.chatId &&
-      (parent.topicId === relation.parentTopicId || parent.identity?.terminalId === relation.parentTerminalId)) ?? null;
+    const matches = parent => parent.chatId === binding.chatId &&
+      (parent.topicId === relation.parentTopicId || parent.identity?.terminalId === relation.parentTerminalId);
+    if (bindings) return bindings.find(matches) ?? null;
+    if (typeof b.store.treeParent === 'function')
+      return b.store.treeParent(binding.chatId, relation.parentTopicId, relation.parentTerminalId) ?? null;
+    return b.store.list().find(matches) ?? null;
   }
   view(binding, pane) {
     if (!binding.tree) return null;
@@ -159,8 +163,8 @@ export class TerminalTree {
     }, `open:${pane.pane_id}`), parent.topicId);
   }
   rows(parent) {
-    const b = this.bridge;
-    return b.store.list().filter(child => child.chatId === parent.chatId && child.tree && this.parent(child)?.topicId === parent.topicId).map(child => ({
+    const b = this.bridge, bindings = b.store.list();
+    return bindings.filter(child => child.chatId === parent.chatId && child.tree && this.parent(child, bindings)?.topicId === parent.topicId).map(child => ({
       topicId: child.topicId, name: child.tree.name || b.sessionIdentity(child).title, title: b.sessionIdentity(child).title,
       sessionId: b.sessionIdentity(child).sessionId, status: child.tree.status,
       age: b.now() - child.tree.createdAt < 60000 ? '刚刚' : `${Math.floor((b.now() - child.tree.createdAt) / 60000)} 分钟`,

@@ -53,7 +53,9 @@ export class StreamTurns {
         header: { title: { tag: 'plain_text', content: `🤖 ${String(agent).slice(0, 40)}` } },
         body: { elements: [{ tag: 'markdown', element_id: 'ft_output', content: '（等待回复）' }] } };
       // An ambiguous entity create can leave an orphan, never a visible message.
+      if (index === 0) b.tracePhase?.(key, 'card_entity_request');
       part.entityId = await b.feishu.streamCreate(card);
+      if (index === 0) b.tracePhase?.(key, 'card_entity_created');
       if (await this.save(binding, entries) === false) return false;
     }
     if (!part.messageId) {
@@ -64,7 +66,9 @@ export class StreamTurns {
         part.messageAttemptAt = b.now();
         if (await this.save(binding, entries) === false) return false;
       }
+      if (index === 0) b.tracePhase?.(key, 'card_send_request');
       part.messageId = await b.feishu.streamSend(binding.topicId, part.entityId, part.messageUuid);
+      if (index === 0) b.tracePhase?.(key, 'card_send_completed');
       if (await this.save(binding, entries) === false) return false;
       b.tracePhase?.(key, 'card_created');
       await b.rememberCard(part.messageId, { schema: '2.0' }, 'turn');

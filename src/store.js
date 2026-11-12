@@ -59,6 +59,11 @@ export class Store {
     const binding = this.data.bindings.find(b => b.paneId === paneId);
     return binding ? structuredClone(binding) : undefined;
   }
+  treeParent(chatId, parentTopicId, parentTerminalId) {
+    const binding = this.data.bindings.find(b => b.chatId === chatId &&
+      (b.topicId === parentTopicId || b.identity?.terminalId === parentTerminalId));
+    return binding ? structuredClone(binding) : undefined;
+  }
   transaction(change) {
     const result = this.queue.then(async () => {
       const next = structuredClone(this.data);
