@@ -94,13 +94,14 @@ claude --resume <sessionId>
   "backends": ["hc", "herdr"],
   "newTerminalBackend": "hc",
   "sessionFollow": "newest",
+  "terminalScope": "all",
   "idleMinutes": 10,
   "stateFile": "./state/bridge.json",
   "auditFile": "./state/audit.jsonl"
 }
 ```
 
-`chatIds` 必须只有一个群，`operatorOpenIds` 至少一个；`defaultCwd` 必须是存在的绝对目录。省略 `backends`、`newTerminalBackend`、`sessionFollow` 时，默认分别为 `["hc", "herdr"]`、`"hc"`、`"newest"`。`sessionFollow: "warn"` 关闭自动迁移和终止，仅保留重复会话警告。`newTerminalBackend` 必须在 `backends` 中；仅使用 legacy herdr 时同时设置 `["herdr"]` 和 `"herdr"`。仅使用 hc 时设 `["hc"]`，避免探测不存在的旧后端。
+`chatIds` 必须只有一个群，`operatorOpenIds` 至少一个；`defaultCwd` 必须是存在的绝对目录。省略 `backends`、`newTerminalBackend`、`sessionFollow`、`terminalScope` 时，默认分别为 `["hc", "herdr"]`、`"hc"`、`"newest"`、`"all"`。`terminalScope: "local"` 只允许本机终端，已有远程话题将解绑并通知，原终端及 hc 跨机连接不受影响。`sessionFollow: "warn"` 关闭自动迁移和终止，仅保留重复会话警告。`newTerminalBackend` 必须在 `backends` 中；仅使用 legacy herdr 时同时设置 `["herdr"]` 和 `"herdr"`。仅使用 hc 时设 `["hc"]`，避免探测不存在的旧后端。
 
 `idleMinutes` 是大于 0 的有限数字，可使用小数，默认 10；只影响自动唤醒终端的空闲回收。hc 的 `waiting_for_person`（有输入正等待人的草稿）也会阻止回收。
 

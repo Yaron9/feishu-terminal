@@ -38,6 +38,8 @@ export async function loadConfig(env = process.env) {
   if ('appId' in config || 'appSecret' in config || 'FEISHU_APP_SECRET' in config) throw new Error('Credentials belong only in env/.env');
   const backends = config.backends ?? ['hc', 'herdr'];
   const newTerminalBackend = config.newTerminalBackend ?? 'hc', sessionFollow = config.sessionFollow ?? 'newest';
+  const terminalScope = config.terminalScope ?? 'all';
+  if (!['all', 'local'].includes(terminalScope)) throw new Error('Invalid terminalScope');
   let claudeCswapPath = env.FEISHU_CSWAP_PATH;
   if (claudeCswapPath !== undefined && (typeof claudeCswapPath !== 'string' || !isAbsolute(claudeCswapPath)))
     throw new Error('FEISHU_CSWAP_PATH must be an absolute path');
@@ -55,7 +57,7 @@ export async function loadConfig(env = process.env) {
     ...(config.labels === undefined ? {} : { labels: config.labels }),
     ...(config.defaultModels === undefined ? {} : { defaultModels: config.defaultModels }),
     ...(config.groups === undefined ? {} : { groups: config.groups }),
-    backends, newTerminalBackend, sessionFollow, idleMinutes,
+    backends, newTerminalBackend, sessionFollow, terminalScope, idleMinutes,
     ...(claudeCswapPath ? { claudeCswapPath } : {}),
     stateFile: resolve(dirname(filename), config.stateFile || join(homedir(), '.local/state/feishu-terminal/bridge.json')),
     auditFile: resolve(dirname(filename), config.auditFile || join(homedir(), '.local/state/feishu-terminal/audit.jsonl')) };

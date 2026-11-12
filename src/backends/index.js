@@ -53,7 +53,7 @@ export class Backends {
 }
 
 export function createBackends(config, options = {}) {
-  return new Backends(config.backends.map(name => name === 'hc' ? new HcBackend() : new HerdrBackend(new HerdrClient())),
+  return new Backends(config.backends.map(name => name === 'hc' ? new HcBackend(undefined, { terminalScope: config.terminalScope }) : new HerdrBackend(new HerdrClient())),
     { newTerminalBackend: config.newTerminalBackend, ...options });
 }
 

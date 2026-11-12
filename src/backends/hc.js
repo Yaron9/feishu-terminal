@@ -8,6 +8,7 @@ import { detectMenu } from '../menus.js';
 import { screenActivity } from '../transcripts/background.js';
 import { yesNoPrompt } from '../render.js';
 import { lookupCli } from '../cli-table.js';
+import { terminalInScope } from '../terminal-scope.js';
 
 const required = ['terminal.list', 'terminal.get', 'terminal.read', 'terminal.send', 'terminal.keys', 'terminal.run', 'terminal.kill', 'events.subscribe', 'server.status'];
 // hc 0.1.19 rejects an unsettled startup before writing any input. Other
@@ -155,9 +156,10 @@ export class HcClient extends HerdrClient {
 }
 
 export class HcBackend {
-  constructor(client = new HcClient()) { this.name = 'hc'; this.client = client; }
+  constructor(client = new HcClient(), { terminalScope = 'all' } = {}) { this.name = 'hc'; this.client = client; this.terminalScope = terminalScope; }
   address(id) {
     if (!/^hc:(?:[a-zA-Z0-9_.-]+\/)?t[a-zA-Z0-9]+$/.test(id)) throw new HerdrError('invalid_terminal');
+    if (!terminalInScope(id, this.terminalScope)) throw new HerdrError('terminal_out_of_scope');
     return id.slice(3);
   }
   normalize(t, hello) {
@@ -170,7 +172,7 @@ export class HcBackend {
   async call(method, params) { let hello; const result = await this.client.request(method, params, h => { hello = h; }); return { result, hello }; }
   async list() {
     const { result, hello } = await this.call('terminal.list', {});
-    return result.terminals.filter(t => t.state === 'live').map(t => this.normalize(t, hello));
+    return result.terminals.filter(t => t.state === 'live' && terminalInScope(`hc:${t.address}`, this.terminalScope)).map(t => this.normalize(t, hello));
   }
   async get(id) {
     const terminal = await this.inspect(id);
@@ -208,7 +210,10 @@ export class HcBackend {
     const terminal = await this.get(`hc:${result.address}`);
     return terminal;
   }
-  subscribe(ids, onEvent, onState) { return this.client.subscribe(ids, event => { if (ids.includes(event.data.pane_id)) onEvent(event); }, onState); }
+  subscribe(ids, onEvent, onState) {
+    const selected = ids.filter(id => terminalInScope(id, this.terminalScope));
+    return this.client.subscribe(selected, event => { if (selected.includes(event.data.pane_id)) onEvent(event); }, onState);
+  }
   identity(t) { return { terminalId: t.terminal_id }; }
   processOf(t) { return t.foreground?.pid ?? t.pid ?? null; }
   status(t, screen = '') {

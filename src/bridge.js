@@ -14,6 +14,7 @@ import { inputHash, normalizeInput } from './input-echo.js';
 import { transcriptAdapters } from './transcripts/index.js';
 import { hcFiles } from './transcripts/files.js';
 import { bridgeBackend } from './backends/index.js';
+import { remoteTerminalAddress, terminalInScope } from './terminal-scope.js';
 import { SessionFollow } from './session-follow.js';
 import { Wake } from './wake.js';
 import { Reap } from './reap.js';
@@ -57,8 +58,18 @@ export class Bridge {
     this.readUsage = usageReader ?? readUsage ?? createUsageReader();
     this.readStatus = statusReader ?? createStatusReader(this.readUsage);
     this.backend = bridgeBackend(backend, herdr, onError);
+    const hc = this.backend.backends?.get('hc');
+    if (hc && config.terminalScope && hc.terminalScope !== config.terminalScope) {
+      // A library host may share the original backend with another bridge.
+      // Scope this instance without mutating that host's connection or filter.
+      const scoped = Object.create(this.backend), scopedHc = Object.create(hc);
+      scopedHc.terminalScope = config.terminalScope;
+      scoped.backends = new Map(this.backend.backends).set('hc', scopedHc);
+      this.backend = scoped;
+    }
     this.sessionFollow = sessionFollow ?? new SessionFollow();
     this.sessionFollow.backend = this.backend;
+    this.sessionFollow.terminalScope = config.terminalScope ?? 'all';
     this.sessionFollow.onCandidates = async candidates => {
       if (this.config.claudeCswapPath) await this.recordCswapSessions(candidates);
     };
@@ -135,7 +146,9 @@ export class Bridge {
       },
     };
   }
+  inScope(paneId) { return terminalInScope(paneId, this.config?.terminalScope); }
   adaptersFor(paneId) {
+    if (!this.inScope(paneId)) return {};
     return typeof this.adapters?.forPane === 'function' ? this.adapters.forPane(paneId) : this.adapters;
   }
   get queue() { return Promise.all([...this.queues.values()]); }
@@ -173,7 +186,7 @@ export class Bridge {
   recentMemberTopic(chatId, member) {
     let best = null, at = -Infinity;
     for (const binding of this.store.list()) {
-      if (binding.chatId !== chatId || binding.frozen || (binding.needs_check && binding.queuedInputs?.length) ||
+      if (!this.inScope(binding.paneId) || binding.chatId !== chatId || binding.frozen || (binding.needs_check && binding.queuedInputs?.length) ||
           (binding.member ?? null) !== member) continue;
       const when = binding.lastInputAt ?? binding.topicRoot?.createdAt ?? 0;
       if (when >= at) { at = when; best = binding; }
@@ -193,7 +206,7 @@ export class Bridge {
     const items = [];
     for (const binding of this.store.list()) {
       const group = this.registry.get(binding.chatId);
-      if (!group) continue;
+      if (!group || !this.inScope(binding.paneId)) continue;
       const pane = panes.get(binding.paneId) ?? {};
       const title = listTitle(binding, topicTitle(pane, binding.sessionTitle));
       items.push({ topicId: binding.topicId, chatId: binding.chatId, group: group.project ?? null,
@@ -247,7 +260,7 @@ export class Bridge {
     const id = String(topicId ?? '').trim();
     if (!id) throw fail('topic_required');
     const binding = this.store.list().find(item => item.topicId === id && this.registry.get(item.chatId));
-    if (!binding) throw fail('topic_not_found');
+    if (!binding || !this.inScope(binding.paneId)) throw fail('topic_not_found');
     if (binding.frozen) throw fail('topic_frozen');
     if (!binding.dormant) return { paneId: binding.paneId };
     await this.wake.ensure(binding, { wait: true, card: false });
@@ -305,7 +318,7 @@ export class Bridge {
         this.enqueue(async () => {
           if (finished) return;
           const binding = this.store.binding(chatId, topicId);
-          if (!binding) throw fail('no_topic');
+          if (!binding || !this.inScope(binding.paneId)) throw fail('no_topic');
           if (busy(binding)) return;
           oldTurn = binding.turn?.id ?? null; sent = true;
           const action = { type: 'input', text: `[来自 ${from}]\n${text}` };
@@ -357,8 +370,36 @@ export class Bridge {
     state.observePromise = observation;
     try { await observation; } finally { if (state.observePromise === observation) state.observePromise = null; }
   }
+  // Remove remote topics before any recovery or follow scan can touch them.
+  // Keep an archival copy and an idempotent notice in the same transaction.
+  async detachRemoteBindings() {
+    if (this.config.terminalScope !== 'local') return;
+    if (!this.store.list().some(binding => !this.inScope(binding.paneId))) return;
+    await this.store.transaction(data => {
+      const detached = data.bindings.filter(binding => !this.inScope(binding.paneId));
+      data.bindings = data.bindings.filter(binding => this.inScope(binding.paneId));
+      const archive = data.scopeDetached ??= [], notices = data.scopeDetachNotices ??= [];
+      for (const binding of detached) {
+        const address = remoteTerminalAddress(binding.paneId);
+        if (!address) continue;
+        archive.push({ binding, detachedAt: this.now() });
+        notices.push({ chatId: binding.chatId, topicId: binding.topicId, address, uuid: randomUUID() });
+      }
+    });
+  }
+  async flushScopeNotices() {
+    if (this.config.terminalScope !== 'local') return;
+    for (const notice of [...(this.store.data.scopeDetachNotices ?? [])]) {
+      try {
+        await this.feishu.reply(notice.topicId, `该话题绑定的是 ${notice.address}（远程），本机模式下已解绑，终端未受影响`, 'text', notice.uuid);
+        await this.store.transaction(data => { data.scopeDetachNotices = (data.scopeDetachNotices ?? []).filter(item => item.uuid !== notice.uuid); });
+      } catch { this.onError('scope_detach_notice_failed'); }
+    }
+  }
   async start({ timers = true } = {}) {
     this.starting = true;
+    await this.detachRemoteBindings();
+    await this.flushScopeNotices();
     await this.wake.recoverClaims();
     await this.scanSessions();
     await this.tree.tick();
@@ -377,6 +418,7 @@ export class Bridge {
   async stop() {
     this.stopped = true; clearInterval(this.timer); this.unsubscribe?.();
     await this.sessionScanPending?.catch(() => {});
+    await this.scopeNoticePending?.catch(() => {});
     await this.queue; await this.backend.dispose();
   }
   resubscribe() {
@@ -1207,6 +1249,10 @@ export class Bridge {
     return this.enqueue(() => this.openSerial(event, paneId, expectedTerminalId), `open:${paneId}`);
   }
   async openSerial(event, paneId, expectedTerminalId, options = {}) {
+    if (!this.inScope(paneId)) {
+      if (!options.automatic) await this.feishu.reply(event.topicId, '本机模式下不能打开远程终端。');
+      return;
+    }
     const existing = this.store.forPane(paneId);
     if (options.automatic && existing) return existing.topicId;
     if (existing && existing.chatId !== event.chatId) throw new Error('终端已变化，请重新 /t ls');
@@ -1686,6 +1732,13 @@ export class Bridge {
     this.tickPending = true;
     this.observeTick = (this.observeTick ?? 0) + 1;
     return (async () => {
+      if (this.config.terminalScope === 'local' && this.store.data.scopeDetachNotices?.length && !this.scopeNoticePending &&
+          this.now() - (this.lastScopeNotice ?? -Infinity) >= 30000) {
+        this.lastScopeNotice = this.now();
+        const pending = this.flushScopeNotices().catch(() => this.onError('scope_detach_notice_failed'));
+        this.scopeNoticePending = pending;
+        pending.then(() => { if (this.scopeNoticePending === pending) this.scopeNoticePending = null; });
+      }
       if (this.now() - (this.lastMaintenance ?? -Infinity) >= 60000) {
         await this.store.maintain(this.now()); this.lastMaintenance = this.now();
         const topics = new Set(this.store.list().map(b => b.topicId));

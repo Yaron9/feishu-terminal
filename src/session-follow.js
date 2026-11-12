@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { localFiles } from './transcripts/files.js';
 import { lookupCli, resumeSessionId } from './cli-table.js';
 import { claudeConfigFromEnv, claudeProcessConfig, claudeConfigRoots } from './claude-config.js';
+import { terminalInScope } from './terminal-scope.js';
 
 // All OS effects are injectable. Only numeric *.json session files are opened;
 // session payloads are projected immediately and never retained or audited.
@@ -71,7 +72,7 @@ export class SessionFollow {
     // Use the owning backend directly: an outage is not an empty process list.
     const terminals = await this.backend.backends.get('hc').list(), result = [];
     for (const terminal of terminals) {
-      if (/^hc:[^/]+\//.test(terminal.pane_id)) continue;
+      if (!terminalInScope(terminal.pane_id, this.terminalScope) || /^hc:[^/]+\//.test(terminal.pane_id)) continue;
       const facts = await this.describe(terminal);
       if ((!facts.sessionVerified || facts.sessionId !== sessionId) && terminal.labels?.session !== sessionId) continue;
       result.push({ pid: this.backend.processOf(terminal), start: terminal.created_ms,
@@ -94,7 +95,7 @@ export class SessionFollow {
         try {
           const { sessionId } = JSON.parse(await this.files.readFile(join(root, 'sessions', entry.name)));
           const candidate = await this.process(pid, sessionId, false, true);
-          if (candidate?.claudeAccount) { result.push(candidate); seenPids.add(pid); }
+          if (candidate?.claudeAccount && terminalInScope(candidate.terminalId, this.terminalScope)) { result.push(candidate); seenPids.add(pid); }
         } catch (error) { if (!['ENOENT', 'ESRCH'].includes(error.code)) throw error; }
       }
     }
@@ -140,7 +141,7 @@ export class SessionFollow {
         const pid = Number(entry.name.slice(0, -5));
         if (seenPids.has(pid)) continue;
         const candidate = await this.process(pid, sessionId, false);
-        if (candidate) { result.push(candidate); seenPids.add(pid); }
+        if (candidate && terminalInScope(candidate.terminalId, this.terminalScope)) { result.push(candidate); seenPids.add(pid); }
       }
     }
     for (const candidate of await this.hcCandidates(sessionId)) {

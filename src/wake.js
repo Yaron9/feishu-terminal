@@ -101,6 +101,7 @@ export class Wake {
   }
   async route(binding, action) {
     const b = this.bridge;
+    if (b.inScope?.(binding.paneId) === false) return;
     if (binding.wakeTarget && action.type === 'keys') {
       await this.control(binding, action.keys);
       await this.ensure(binding, { wait: false }); return;
@@ -125,7 +126,9 @@ export class Wake {
   async ensure(binding, { wait = true, card = true } = {}) {
     const b = this.bridge;
     binding = b.store.binding(binding.chatId, binding.topicId);
-    if (!binding || binding.frozen) return;
+    if (!binding || binding.frozen || b.inScope?.(binding.paneId) === false) return;
+    if (binding.wakeTarget && b.inScope?.(binding.wakeTarget.paneId) === false)
+      throw Object.assign(new Error('Remote wake target is outside the terminal scope'), { code: 'terminal_out_of_scope' });
     // Only a missing engine may inherit the group default; never replace one
     // saved on the session just because the group later changed.
     if (!binding.cli) {
