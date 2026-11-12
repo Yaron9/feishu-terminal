@@ -101,6 +101,18 @@ test('timing telemetry contains phases and random trace IDs but no message conte
   assert.equal(new Set(events.map(e=>e.trace)).size,1);
 });
 
+test('blocked input retry retains the original timing trace until written',async t=>{
+  const f=await fixture(t),topic=f.binding().topicId,events=[];f.h.bridge.timing=event=>events.push(event);
+  const send=f.h.bridge.backend.sendText.bind(f.h.bridge.backend);let attempts=0;
+  f.h.bridge.backend.sendText=async(...args)=>{if(++attempts===1)throw Object.assign(new Error('busy'),{code:'agent_blocked'});return send(...args);};
+  await f.h.bridge.handle(message('retry prompt','retry-trace',topic));
+  await f.h.store.update(f.binding().chatId,topic,{queuedInputs:[{id:'queued',type:'input',text:'retry prompt'}]});
+  f.h.advance(301000); // A long-lived queued input must not lose its trace.
+  await f.h.bridge.input(f.binding(),'retry prompt');
+  assert.equal(attempts,2);const received=events.find(e=>e.phase==='event_received'),written=events.find(e=>e.phase==='input_written');
+  assert.ok(received);assert.ok(written);assert.equal(written.trace,received.trace);
+});
+
 test('stream updates keep the current turn on one card and preserve a long answer over continuation cards',async t=>{
   const f=await fixture(t),topic=f.binding().topicId,text='汉🙂a'.repeat(1000);
   await f.h.bridge.handle(message('long answer','long',topic));

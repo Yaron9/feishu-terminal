@@ -102,7 +102,8 @@ export class Bridge {
   traceInput(topicId, inputId) {
     if (!this.timing) return;
     const pending = this.timingQueues.get(topicId) ?? [];
-    while (pending.length && this.now() - pending[0].receivedAt > 300000) pending.shift();
+    const queued = this.store.data.bindings?.some(binding => binding.topicId === topicId && binding.queuedInputs?.length);
+    while (!queued && pending.length && this.now() - pending[0].receivedAt > 300000) pending.shift();
     const trace = pending.shift();
     if (pending.length) this.timingQueues.set(topicId, pending); else this.timingQueues.delete(topicId);
     if (trace) {
@@ -110,12 +111,21 @@ export class Bridge {
       if (this.timingInputs.size > 1000) this.timingInputs.delete(this.timingInputs.keys().next().value);
     }
   }
+  traceRetry(topicId, inputId) {
+    const trace = this.timingInputs.get(inputId);
+    if (!trace) return;
+    this.timingInputs.delete(inputId);
+    const pending = this.timingQueues.get(topicId) ?? [];
+    pending.unshift(trace);
+    this.timingQueues.set(topicId, pending);
+  }
   emitTiming(trace, phase) {
     if (!trace || !this.timing) return;
     try { this.timing({ trace: trace.id, phase, at: new Date(this.now()).toISOString(), elapsedMs: this.now() - trace.receivedAt }); }
     catch { /* telemetry must not affect a user turn */ }
   }
   tracePhase(inputId, phase) { this.emitTiming(this.timingInputs.get(inputId), phase); }
+  traceQueuedPhase(topicId, phase) { this.emitTiming(this.timingQueues.get(topicId)?.[0], phase); }
   // Creation notifications must never delay or fail a message turn. Do not
   // log callback messages: hosts may include sensitive terminal data.
   notifyTerminal(binding, pane) {
@@ -1472,6 +1482,7 @@ export class Bridge {
     } catch (error) {
       if (['connection_error', 'connection_closed', 'timeout'].includes(error.code)) error.inputId = inputId;
       if (!['agent_blocked', 'blocked'].includes(error.code)) throw error;
+      this.traceRetry(binding.topicId, inputId);
       if (onBlocked) await onBlocked(inputId);
       else await this.store.transaction(data => {
         const b = data.bindings.find(b => b.chatId === binding.chatId && b.topicId === binding.topicId);

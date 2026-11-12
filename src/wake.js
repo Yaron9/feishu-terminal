@@ -183,6 +183,7 @@ export class Wake {
     if (!binding.dormant && !binding.wakePending) { await this.drain(binding); return; }
     if (!binding.wakePending) {
       await b.updateGeneration(binding, { wakePending: true });
+      b.traceQueuedPhase?.(binding.topicId, 'wake_started');
       if (!(binding.freshLaunch && binding.topicRoot?.type === 'user'))
         await b.feishu.reply(binding.topicId, '正在唤醒…');
       binding = b.store.binding(binding.chatId, binding.topicId);
@@ -297,6 +298,7 @@ export class Wake {
         terminal = await b.backend.backends.get('hc').create(instructions ? `${command} ${instructions}` : command, binding.cwd,
           { labels: terminalLabels(b.registry, binding.chatId, { 'ft.woken': '1', ...(binding.sessionId ? { session: binding.sessionId } : {}) }),
             ...(parentId ? { parent: parentId } : {}) });
+        b.traceQueuedPhase?.(binding.topicId, 'wake_terminal_created');
         b.notifyTerminal?.(binding, terminal);
         await b.store.transaction(data => { (data.createdTerminals ??= []).push(terminal.terminal_id); });
       }
@@ -310,6 +312,7 @@ export class Wake {
       terminal = await this.target(binding);
       if (!terminal) { await this.dormant(binding); return; }
       if (this.ready(binding, terminal)) {
+        b.traceQueuedPhase?.(binding.topicId, 'wake_ready');
         await this.rebind(binding, terminal); return;
       }
       if (b.now() >= deadline) break;

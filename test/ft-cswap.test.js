@@ -125,6 +125,12 @@ async function wakeFixture(t, candidates = []) {
   return { store, bridge, calls, replies, term, wake: new Wake(bridge) };
 }
 
+test('wake emits content-free timing for queued terminal startup', async t => {
+  const h=await wakeFixture(t),phases=[];h.bridge.traceQueuedPhase=(_topic,phase)=>phases.push(phase);
+  await h.wake.ensure(h.store.list()[0],{wait:false,card:false});
+  assert.deepEqual(phases,['wake_started','wake_terminal_created']);
+});
+
 test('resume uses the current cswap account and never launches bare Claude', async t => {
   const h = await wakeFixture(t);
   await h.wake.ensure(h.store.list()[0], { wait: false, card: false });
