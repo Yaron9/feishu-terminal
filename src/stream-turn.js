@@ -84,11 +84,36 @@ export class StreamTurns {
       if (await this.save(binding, entries) === false) return false;
     }
     const op = part.pending;
-    if (op.kind === 'content') await b.feishu.streamContent(part.entityId, 'ft_output', op.text, op.sequence, op.uuid);
-    else if (op.kind === 'open') await b.feishu.streamOpen(part.entityId, op.sequence, op.uuid);
-    else await b.feishu.streamClose(part.entityId, op.sequence, op.uuid);
+    try {
+      if (op.kind === 'content') await b.feishu.streamContent(part.entityId, 'ft_output', op.text, op.sequence, op.uuid);
+      else if (op.kind === 'open') await b.feishu.streamOpen(part.entityId, op.sequence, op.uuid);
+      else await b.feishu.streamClose(part.entityId, op.sequence, op.uuid);
+    } catch (error) {
+      if (String(error?.code) !== '300309' || !['content', 'close'].includes(op.kind)) throw error;
+      // A 300309 response confirms that this request was rejected because the
+      // server has already closed streaming. Never abandon an uncertain send.
+      if (op.kind === 'close') {
+        part.closed = true;
+        delete part.pending;
+        return await this.save(binding, entries) !== false;
+      }
+      if ((op.recoveryCount ?? 0) >= 3) throw error;
+      part.closed = true;
+      part.pending = { kind: 'open', sequence: op.sequence, uuid: randomUUID(),
+        resumeContent: op.text, recoveryCount: (op.recoveryCount ?? 0) + 1 };
+      if (await this.save(binding, entries) === false) return false;
+      return this.operation(binding, key, index, 'open', null);
+    }
     part.sequence = op.sequence;
     if (op.kind === 'content') { part.text = op.text; b.tracePhase?.(key, 'card_updated'); } else part.closed = op.kind === 'close';
+    if (op.kind === 'open' && Object.hasOwn(op, 'resumeContent')) {
+      // Save the next operation before sending it. A restart or lost reply can
+      // then retry with exactly the same sequence and UUID.
+      part.pending = { kind: 'content', text: op.resumeContent, sequence: op.sequence + 1,
+        uuid: randomUUID(), recoveryCount: op.recoveryCount };
+      if (await this.save(binding, entries) === false) return false;
+      return this.operation(binding, key, index, 'content', op.resumeContent);
+    }
     delete part.pending;
     return await this.save(binding, entries) !== false;
   }
