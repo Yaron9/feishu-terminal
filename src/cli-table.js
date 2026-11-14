@@ -85,11 +85,26 @@ const menuScreen = screen => {
   return footer >= 0 && lines.slice(0, footer).some(line => /^\s*[❯›>→]\s+\S/u.test(line)) &&
     lines.slice(footer + 1).every(line => !line.trim() || /[↑↓].*(?:browse|navigate)/i.test(line));
 };
+// Claude's usage-limit wait: it keeps auto-continuing by itself and exits
+// only when someone really quits it. Both observed renderings match —
+// "Usage limit reached · continuing automatically at 2pm · esc to cancel" and
+// "⚠ Usage limit reached · limit resets 7pm / Continuing automatically at 7pm ·
+// Esc to cancel · /usage-credits to continue now".
+export const claudeUsageWait = /usage limit reached[\s\S]{0,160}continuing automatically/i;
+// The wall-clock moment the wait ends, shown on the same screen.
+export function claudeUsageWaitTime(text) {
+  const match = /continuing automatically\s+at\s+([^·\n\r]+)/i.exec(String(text ?? ''));
+  return match ? match[1].replace(/\s+·.*$/, '').trim() : null;
+}
+
 // `model` is the remembered-model template per row. Each segment is appended
 // whole or dropped whole: a pi model recorded without a provider still yields
 // just `--model X`, and an unrecorded codex effort adds no `-c` segment.
 export const CLI_TABLE = Object.freeze([
-  { cli: 'claude', launch: 'claude', model: ['--model {model}'], footerPatterns: [/^\s*⏵⏵.*(?:mode|interrupt)/i, /^\s*\? for shortcuts/i], agents: ['claude', 'claude-code'], resume: 'claude --resume {id}', readyStates: ['idle', 'done', 'error'], exit: { keys: ['/', 'e', 'x', 'i', 't', 'enter'], maxAttempts: 1 }, probe: probeClaude },
+  { cli: 'claude', launch: 'claude', model: ['--model {model}'], footerPatterns: [/^\s*⏵⏵.*(?:mode|interrupt)/i, /^\s*\? for shortcuts/i], agents: ['claude', 'claude-code'], resume: 'claude --resume {id}', readyStates: ['idle', 'done', 'error'], exit: { keys: ['/', 'e', 'x', 'i', 't', 'enter'], maxAttempts: 1 }, probe: probeClaude,
+    // The usage-limit wait auto-resumes by itself and must never be reaped as
+    // idle: retiring it would cancel the automatic continue.
+    backgroundScreen: claudeUsageWait },
   { cli: 'codex', launch: 'codex --no-daemon -c check_for_update_on_startup=false', model: ['-m {model}', '-c model_reasoning_effort={effort}'], backgroundScreen: /\b[1-9]\d* background terminals? running\b/i, footerPatterns: [/^\s*\? for shortcuts(?:\s|$)/i, /^\s*[^\n]*\s·\s(?:[A-Za-z]:[\\/]|~[\\/]|\/).*$/], agents: ['codex'], resume: 'codex resume {id} --no-daemon -c check_for_update_on_startup=false', readyStates: ['idle', 'done', 'error'], exit: { keys: ['ctrl+c'], maxAttempts: 3 }, probe: probeCodex },
   { cli: 'pi', launch: 'pi', instructions: '--append-system-prompt {file}', model: ['--provider {provider}', '--model {model}'], footerPatterns: [/^\s*\d+(?:\.\d+)?%\/\S+.*(?:model|•)/i], agents: ['pi'], resume: 'pi --session {id}', readyStates: ['idle', 'done', 'error'], exit: { keys: ['ctrl+d'], maxAttempts: 1 }, probe: probePi },
 ]);

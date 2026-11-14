@@ -20,6 +20,11 @@ export class Wake {
       if (await b.updateGeneration(binding, { sessionTitle })) state.cardPending = state.forceTurnCard = true;
     }
     await b.tree.observe(binding, terminal);
+    // The CLI process is gone — the pane fell back to a bare shell — so the
+    // binding must not stay live: the next message would be typed into that
+    // shell. Retire the empty pane and enter the dormancy the reap itself
+    // produces, so the next message resumes the recorded session instead.
+    if (await this.cliExited(binding, terminal)) return;
     if (b.now() - (state.lastSessionProbe ?? -Infinity) < 1000) return;
     state.lastSessionProbe = b.now();
     const facts = await b.sessionFollow.describe(terminal);
@@ -95,9 +100,37 @@ export class Wake {
   async dormant(binding) {
     const b = this.bridge;
     await b.updateGeneration(binding, { dormant: true, frozen: false, pendingCard: null, pendingMenuCard: null,
-      outputBatch: null, recoveryPending: null });
+      outputBatch: null, recoveryPending: null, usageWaitHold: null });
     await b.tree.finished(binding);
     b.state(binding).verified = false; b.resubscribe();
+  }
+  // A pane whose CLI exited leaves an idle shell behind (herdr keeps the pane
+  // alive). That shell is not the topic's engine: keeping the binding live
+  // there sends phone messages into bash. Only an ft-owned pane carrying a
+  // resumable session is retired, mirroring the reap's own completion:
+  // close the empty pane, then go dormant in one generation bump.
+  async cliExited(binding, terminal) {
+    const b = this.bridge;
+    if (binding.dormant || binding.frozen || binding.wakePending || binding.wakeAttempt ||
+        (binding.sessionHandoff && !binding.sessionHandoff.done) || !b.registry?.get(binding.chatId)) return false;
+    const row = CLI_TABLE.find(row => row.cli === binding.cli);
+    if (!row || !/^hc:t[a-zA-Z0-9]+$/.test(binding.paneId ?? '') ||
+        !/^[a-zA-Z0-9_-]+$/.test(binding.sessionId ?? '') || !binding.cwd) return false;
+    if (terminal.state !== 'live' || lookupCli(terminal) || !b.identitiesMatch(binding, terminal) ||
+        binding.turn?.background?.running?.length) return false;
+    if (!(terminal.labels?.['source'] === 'feishu-terminal' || terminal.labels?.['ft.woken'] === '1' ||
+        b.store.data?.createdTerminals?.includes(terminal.terminal_id))) return false;
+    if (b.store.data?.reaps?.some(record => record.paneId === binding.paneId)) return false;
+    if (!b.backend?.close) return false;
+    try { await b.backend.close(binding.paneId); }
+    catch (error) {
+      if (!['not_found', 'pane_not_found'].includes(error?.code)) {
+        b.backend.reportError?.(b.backend.backend?.(binding.paneId), error);
+        return true; // retry on a later observe; meanwhile nothing new is sent
+      }
+    }
+    await this.dormant(binding);
+    return true;
   }
   async route(binding, action) {
     const b = this.bridge;
@@ -339,7 +372,7 @@ export class Wake {
         firstWakeCardId: current.freshLaunch && current.topicRoot?.type === 'user' ? current.wakeCardId : null,
         unknownSessionNotified: false, allowDesktop: true, nonce: randomUUID(), menuNonce: randomUUID(),
         pendingCard: null, pendingMenuCard: null, cardMenu: null, menuConfirm: null, menuPage: 0,
-        menuCardId: null, cardSignature: null, menuSignature: null, sessionHandoff: null, outputBatch: null });
+        menuCardId: null, cardSignature: null, menuSignature: null, sessionHandoff: null, outputBatch: null, usageWaitHold: null });
       if (current.tree) data.treeSeen = [...new Set([...(data.treeSeen ?? []), current.identity.terminalId])];
       for (const child of data.bindings) if (child.chatId === current.chatId && child.tree?.parentTopicId === current.topicId)
         child.tree.parentTerminalId = current.identity.terminalId;
@@ -409,6 +442,7 @@ export class Wake {
       binding = b.store.binding(binding.chatId, binding.topicId);
       const item = binding?.queuedInputs?.[0];
       if (!item || binding.queuedClaim || binding.dormant || binding.frozen || binding.wakePending || binding.needs_check) return;
+      if (binding.usageWaitHold && b.now() < binding.usageWaitHold.until) return;
       if (item.retryAt && b.now() < item.retryAt) return;
       await b.verify(binding);
       // Claim immediately before the input send. An uncertain delivery uses

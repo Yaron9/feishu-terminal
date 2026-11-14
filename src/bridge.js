@@ -24,7 +24,7 @@ import { topicTitle, sessionTitle, cleanTitle, listTitle } from './topics.js';
 import { paneLabel } from './panes.js';
 import { PanePicker } from './picker.js';
 import { detectMenu, sameMenu, sameMenuChoices, approvalContext, resumeWarnings, menuControls, menuPageSize } from './menus.js';
-import { lookupCli, CLI_TABLE, shellQuote } from './cli-table.js';
+import { lookupCli, CLI_TABLE, shellQuote, claudeUsageWait, claudeUsageWaitTime } from './cli-table.js';
 import { currentClaudeAccount, inheritedClaudeAccount } from './claude-account.js';
 import { modelKey, cleanModel, sameModel } from './group-model.js';
 import { matchMember } from './members.js';
@@ -1062,6 +1062,12 @@ export class Bridge {
       }
       throw Object.assign(new Error('Binding unverified'), { code: 'binding_unverified' });
     }
+    // observe may have retired a pane whose CLI exited: the binding is
+    // dormant now, so the caller must resume instead of touching the pane.
+    if (this.store.binding(binding.chatId, binding.topicId)?.dormant) {
+      state.verified = false;
+      throw Object.assign(new Error('Binding dormant'), { code: 'binding_dormant' });
+    }
   }
   async backendUnavailable(binding, error, ioOutage = false) {
     const state = this.state(binding);
@@ -1162,6 +1168,27 @@ export class Bridge {
   }
   agentName(agent) { return ({ claude: 'Claude', codex: 'Codex', pi: 'Pi' })[String(agent).toLowerCase()] ?? String(agent); }
   inputHash(text) { return inputHash(text); }
+  // Called from input() when the pane shows Claude's usage-limit wait: nothing
+  // is typed. Drain attempts are held for a minute, the phone learns when the
+  // CLI resumes, and a directly-delivered text is queued durably instead.
+  async holdForUsageWait(binding, text, screenText, queue) {
+    const moment = claudeUsageWaitTime(screenText);
+    const state = this.state(binding), notice = `额度用尽${moment ? `，约 ${moment} 自动继续` : ''}；消息已保留，恢复后自动送入，不会丢失。`;
+    const known = state.usageWaitNotice;
+    if (!known || known.notice !== notice || this.now() - known.at > 30 * 60000) {
+      state.usageWaitNotice = { notice, at: this.now() };
+      try { await this.feishu.reply(binding.topicId, notice, 'text'); } catch { this.onError('usage_wait_notice_failed'); }
+    }
+    await this.updateGeneration(binding, { usageWaitHold: { until: this.now() + 60000 } });
+    if (!queue) return;
+    const current = this.store.binding(binding.chatId, binding.topicId);
+    if (!current) return;
+    await this.store.transaction(data => {
+      const item = data.bindings.find(b => b.chatId === binding.chatId && b.topicId === binding.topicId);
+      if (!this.sameGeneration(current, item)) return;
+      item.queuedInputs = [...(item.queuedInputs ?? []), { id: randomUUID(), type: 'input', text }];
+    });
+  }
   async rememberInput(binding, text) {
     const id = randomUUID(), now = this.now(), normalized = normalizeInput(text);
     await this.store.transaction(data => {
@@ -1449,6 +1476,13 @@ export class Bridge {
       await this.updateGeneration(binding, { lastTranscript: state.previous, screenCardFresh: true, screenInteraction: randomUUID() });
     }
     const { read: inputScreen } = await this.readVerified(binding, () => this.backend.read(binding.paneId, { source: 'visible' }));
+    // Claude sitting on its usage-limit wait cannot take input yet: typing
+    // now would land on the wait screen and be lost. Keep the message queued,
+    // hold further drain attempts briefly and tell the phone when it resumes.
+    if (binding.cli === 'claude' && claudeUsageWait.test(inputScreen.text)) {
+      await this.holdForUsageWait(binding, text, inputScreen.text, !claim);
+      return false;
+    }
     const inputInteraction = randomUUID();
     const current = this.store.binding(binding.chatId, binding.topicId);
     await this.updateGeneration(binding, { lastInputAt: this.now(), inputScreen: stripChrome(inputScreen.text).split('\n').filter(line => line.trim()).join('\n'),
@@ -1495,6 +1529,7 @@ export class Bridge {
       await this.refresh(binding, true, true); return false;
     }
     state.dirty = true;
+    if (binding.usageWaitHold) await this.updateGeneration(binding, { usageWaitHold: null });
     return true;
   }
   async button(event, binding) {
