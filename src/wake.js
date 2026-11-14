@@ -22,8 +22,8 @@ export class Wake {
     await b.tree.observe(binding, terminal);
     // The CLI process is gone — the pane fell back to a bare shell — so the
     // binding must not stay live: the next message would be typed into that
-    // shell. Retire the empty pane and enter the dormancy the reap itself
-    // produces, so the next message resumes the recorded session instead.
+    // shell. Require at least two observations >=5s apart before retiring the
+    // pane, so a transient herdr agent-detection flicker cannot kill a live CLI.
     if (await this.cliExited(binding, terminal)) return;
     if (b.now() - (state.lastSessionProbe ?? -Infinity) < 1000) return;
     state.lastSessionProbe = b.now();
@@ -106,22 +106,30 @@ export class Wake {
   }
   // A pane whose CLI exited leaves an idle shell behind (herdr keeps the pane
   // alive). That shell is not the topic's engine: keeping the binding live
-  // there sends phone messages into bash. Only an ft-owned pane carrying a
-  // resumable session is retired, mirroring the reap's own completion:
-  // close the empty pane, then go dormant in one generation bump.
+  // there sends phone messages into bash. Require two consecutive observations
+  // at least 5 seconds apart with no CLI (any CLI sighting resets the timer),
+  // then close the empty pane and go dormant in one generation bump.
   async cliExited(binding, terminal) {
-    const b = this.bridge;
+    const b = this.bridge, state = b.state?.(binding);
+    const clear = () => { if (state) state.cliExitedMiss = null; };
     if (binding.dormant || binding.frozen || binding.wakePending || binding.wakeAttempt ||
-        (binding.sessionHandoff && !binding.sessionHandoff.done) || !b.registry?.get(binding.chatId)) return false;
+        (binding.sessionHandoff && !binding.sessionHandoff.done) || !b.registry?.get(binding.chatId)) { clear(); return false; }
     const row = CLI_TABLE.find(row => row.cli === binding.cli);
     if (!row || !/^hc:t[a-zA-Z0-9]+$/.test(binding.paneId ?? '') ||
-        !/^[a-zA-Z0-9_-]+$/.test(binding.sessionId ?? '') || !binding.cwd) return false;
+        !/^[a-zA-Z0-9_-]+$/.test(binding.sessionId ?? '') || !binding.cwd) { clear(); return false; }
     if (terminal.state !== 'live' || lookupCli(terminal) || !b.identitiesMatch(binding, terminal) ||
-        binding.turn?.background?.running?.length) return false;
+        binding.turn?.background?.running?.length) { clear(); return false; }
     if (!(terminal.labels?.['source'] === 'feishu-terminal' || terminal.labels?.['ft.woken'] === '1' ||
-        b.store.data?.createdTerminals?.includes(terminal.terminal_id))) return false;
-    if (b.store.data?.reaps?.some(record => record.paneId === binding.paneId)) return false;
-    if (!b.backend?.close) return false;
+        b.store.data?.createdTerminals?.includes(terminal.terminal_id))) { clear(); return false; }
+    if (b.store.data?.reaps?.some(record => record.paneId === binding.paneId)) { clear(); return false; }
+    if (!b.backend?.close) { clear(); return false; }
+    const now = b.now(), miss = state?.cliExitedMiss;
+    if (!miss || miss.terminalId !== terminal.terminal_id) {
+      if (state) state.cliExitedMiss = { terminalId: terminal.terminal_id, firstAt: now, count: 1 };
+      return false;
+    }
+    miss.count += 1;
+    if (miss.count < 2 || now - miss.firstAt < 5000) return false;
     try { await b.backend.close(binding.paneId); }
     catch (error) {
       if (!['not_found', 'pane_not_found'].includes(error?.code)) {
@@ -129,6 +137,7 @@ export class Wake {
         return true; // retry on a later observe; meanwhile nothing new is sent
       }
     }
+    clear();
     await this.dormant(binding);
     return true;
   }

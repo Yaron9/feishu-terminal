@@ -102,7 +102,12 @@ test('an exited CLI (pane back to a shell) resumes the session instead of typing
   const h = await harness(t);
   // The CLI process exits; herdr keeps the pane alive as a bash prompt.
   h.pane.agent = 'bash'; h.pane.status = null; h.pane.output = 'ubuntu@vps:~$ ';
-  h.advance(1000);
+  // Two observations at least 5s apart, both without the CLI, retire the pane.
+  h.advance(1000); await h.tick();
+  assert.equal(h.kills().length, 0, 'the first sighting alone must not close the pane');
+  assert.ok(!h.binding().dormant);
+  h.advance(5000); await h.tick();
+  assert.equal(h.kills().length, 1);
   await h.bridge.handle(message('继续把任务弄好', 'topic', 'topic'));
   const binding = h.binding();
   // The message reached a fresh cswap resume terminal, never the old shell.
@@ -119,6 +124,28 @@ test('an exited CLI (pane back to a shell) resumes the session instead of typing
   assert.equal(binding.sessionId, 'session-1');
   assert.notEqual(binding.paneId, 'hc:t1');
   assert.equal(binding.queuedInputs?.length ?? 0, 0);
+});
+
+test('a single agent-detection flicker never retires a live CLI pane', async t => {
+  const h = await harness(t);
+  // One observation without the CLI, then the CLI is seen again: reset.
+  h.pane.agent = 'bash'; h.pane.status = null; h.pane.output = 'ubuntu@vps:~$ ';
+  h.advance(1000); await h.tick();
+  h.pane.agent = 'claude-code'; h.pane.status = { app: 'claude', state: 'done' }; h.pane.output = '❯ working';
+  h.advance(3000); await h.tick();
+  assert.equal(h.kills().length, 0, 'a CLI sighting resets the miss timer');
+  // Gone again: the window restarts, so <5s of misses must not close it.
+  h.pane.agent = 'bash'; h.pane.status = null; h.pane.output = 'ubuntu@vps:~$ ';
+  h.advance(1000); await h.tick();
+  h.advance(4999); await h.tick();
+  assert.equal(h.kills().length, 0, 'misses under 5s apart must not close the pane');
+  assert.ok(!h.binding().dormant);
+  assert.equal(h.pane.state, 'live');
+  // Sustained absence for >=5s does retire it (observe itself is throttled to
+  // one pass per 250ms, so the follow-up observation is a second later).
+  h.advance(1000); await h.tick();
+  assert.equal(h.kills().length, 1);
+  assert.equal(h.binding().dormant, true);
 });
 
 test('a message arriving while Claude waits on the usage limit is kept, not typed', async t => {
