@@ -159,3 +159,25 @@ test('resuming an old session in a new pane opens a new topic', async t => {
   assert.equal(h.roots().filter(c => (c.text ?? c.content)?.header?.title?.content === 'Duplicate of live').length, 0,
     'a live duplicate of the same session is not mirrored again');
 });
+
+test('the startup sweep closes stale Claude bindings without a single PATCH', async t => {
+  const h = await harness(t);
+  // 30 pre-existing dormant Claude bindings whose panes are long gone.
+  for (let i = 0; i < 30; i += 1) {
+    await h.store.bind({ chatId: 'oc_test', topicId: 'old' + i, paneId: 'hc:gone' + i, identity: { terminalId: 'hc:gone:' + i },
+      cli: 'claude', cwd: h.root, dormant: true, sessionTitle: 'old ' + i,
+      topicRoot: { type: 'interactive', text: 'old ' + i, publishedTitle: 'old ' + i } });
+  }
+  await h.bridge.tick();
+  const bindings = h.store.list().filter(b => b.topicId.startsWith('old'));
+  assert.equal(bindings.every(b => b.closed === true), true, 'every stale binding is closed');
+  assert.equal(bindings.every(b => b.closedReason === 'pre_existing'), true);
+  assert.equal(h.patches().length, 0, 'the startup sweep never patches a card');
+  assert.equal(h.roots().length, 0, 'and never opens a topic for a dead pane');
+  // A session that was live at startup and ends afterwards *is* retitled.
+  const pane = h.makePane({ title: 'Live now' });
+  h.advance(6000); await h.bridge.tick();
+  pane.state = 'finished';
+  h.advance(6000); await h.bridge.tick();
+  assert.equal(h.patches().length, 1, 'a real exit after startup is retitled once');
+});

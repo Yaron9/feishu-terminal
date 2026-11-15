@@ -13,7 +13,7 @@ const escape = text => clean(text ?? '').replace(/&/g, '&amp;').replace(/</g, '&
 
 export class Mirror {
   constructor(bridge, { scanMs = 5000, closeAfterMs = 10000 } = {}) {
-    Object.assign(this, { bridge, scanMs, closeAfterMs, lastScan: -Infinity, misses: new Map() });
+    Object.assign(this, { bridge, scanMs, closeAfterMs, lastScan: -Infinity, misses: new Map(), baseline: null });
   }
   claudePane(pane) {
     return pane?.state === 'live' && lookupCli(pane)?.cli === 'claude';
@@ -44,6 +44,19 @@ export class Mirror {
     const live = new Map(panes.filter(p => p.state === 'live').map(p => [p.pane_id, p]));
     const blocked = new Set(panes.filter(p => p.state !== 'live').map(p => p.pane_id));
     const bound = new Map((b.store.data.bindings ?? []).map(item => [item.paneId, item]));
+    // First scan after startup: sessions that were already over (dormant, or no
+    // live pane) are closed silently. Retitling dozens of old topics would push
+    // them all back to the phone.
+    if (!this.baseline) {
+      this.baseline = new Set((b.store.data.bindings ?? []).filter(item => item.cli === 'claude').map(item => item.paneId));
+      for (const binding of b.store.data.bindings ?? []) {
+        if (binding.closed || binding.cli !== 'claude') continue;
+        const pane = live.get(binding.paneId);
+        if (pane && this.claudePane(pane)) continue;
+        this.misses.delete(binding.paneId);
+        await this.close(binding, { silent: true });
+      }
+    }
     for (const pane of live.values()) {
       if (!this.claudePane(pane)) continue;
       this.misses.delete(pane.pane_id);
@@ -100,19 +113,20 @@ export class Mirror {
       sessionTitle: title, topicRoot: { ...binding.topicRoot, text: title, publishedTitle: title } });
     try { await b.audit(auditRecord({ topicId: binding.topicId, paneId: pane.pane_id, action: 'topic_renamed', hash: null })); } catch { /* ignore */ }
   }
-  async close(binding) {
+  async close(binding, { silent = false } = {}) {
     const b = this.bridge;
     const name = binding.sessionTitle || binding.topicRoot?.publishedTitle || String(binding.paneId ?? '').replace(/^hc:/, '');
     const closedTitle = name.endsWith(CLOSED_SUFFIX) ? name : name + CLOSED_SUFFIX;
     // Only a card root can be retitled. A topic that started from a user's own
     // message is left exactly as it is: closing never posts a new message.
-    if (binding.topicRoot?.type === 'interactive') {
+    // "silent" is the startup sweep: state only, no Feishu write at all.
+    if (!silent && binding.topicRoot?.type === 'interactive') {
       try {
         await b.feishu.patch(binding.topicId, this.card(closedTitle, { pane_id: binding.paneId, cwd: binding.cwd }));
       } catch { /* deleted root: the send guard closes it */ }
     }
     await b.store.update(binding.chatId, binding.topicId, {
-      closed: true, closedAt: b.now(), closedReason: 'session_ended', dormant: true,
+      closed: true, closedAt: b.now(), closedReason: silent ? 'pre_existing' : 'session_ended', dormant: true,
       sessionTitle: closedTitle, topicRoot: { ...(binding.topicRoot ?? {}), text: closedTitle, publishedTitle: closedTitle } });
     const state = b.runtime.get(binding.topicId);
     if (state) { state.cardPending = false; state.forceTurnCard = false; state.menu = null; }
