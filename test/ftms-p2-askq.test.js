@@ -1,0 +1,66 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { detectMenu } from '../src/menus.js';
+import { menuElements } from '../src/render.js';
+import { legacyHarness, message } from './helpers.js';
+
+const fixture = async name => readFile(new URL(`./fixtures/ftms-p2-askq-${name}.txt`, import.meta.url), 'utf8');
+const callbacks = card => JSON.stringify(card).match(/"key":"(?:menu:select:\d+|[12])"/g) ?? [];
+
+test('real two question Claude screen gives each tab option callbacks and a working Submit', async () => {
+  const [q1, q2, submit] = await Promise.all(['q1', 'q2', 'submit'].map(fixture));
+  for (const [screen, expected, questionLength, descriptionLength] of [[q1, 3, 126, 122], [q2, 2, 90, 59]]) {
+    const menu = detectMenu(screen, { status: 'working', cli: 'claude' });
+    assert.equal(menu.kind, 'list');
+    assert.equal(menu.title.length, questionLength, 'wrapped question must remain complete');
+    assert.equal(menu.items[0].sublabel.replace(/\n/g, '').length, descriptionLength);
+    assert.equal(menu.items.length, expected + 2, 'screen includes the Other and Chat control');
+    const buttons = menuElements({ menu, topicId: 'fixture', nonce: 'fixture' });
+    const keys = callbacks(buttons);
+    for (let i = 0; i < expected; i += 1) assert.ok(keys.includes(`"key":"menu:select:${i}"`));
+  }
+  const review = detectMenu(submit, { status: 'working', cli: 'claude' });
+  assert.equal(review.kind, 'numbered');
+  assert.deepEqual(review.items.map(item => item.label), ['Submit answers', 'Cancel']);
+});
+
+test('second question and Submit render actionable callbacks in the same topic card', async t => {
+  const h = await legacyHarness(t);
+  const pane = h.fake.create(), q2 = await fixture('q2'), submit = await fixture('submit');
+  Object.assign(pane, { agent: 'claude', agent_status: 'working', visible: q2, text: q2 });
+  await h.bridge.handle(message('/t open w1:p1', 'p2-open'));
+  await h.bridge.tick();
+  let b = h.store.forPane('w1:p1');
+  let card = h.feishu.calls.findLast(c => c.id === b.menuCardId && (c.type === 'patch' || c.msgType === 'interactive'));
+  assert.ok(callbacks(card?.card ?? card?.content).includes('"key":"menu:select:1"'));
+  Object.assign(pane, { visible: submit, text: submit });
+  h.bridge.state(b).dirty = true;
+  h.advance(2000); await h.bridge.tick();
+  b = h.store.forPane('w1:p1');
+  card = h.feishu.calls.findLast(c => c.id === b.menuCardId && (c.type === 'patch' || c.msgType === 'interactive'));
+  assert.ok(callbacks(card?.card ?? card?.content).includes('"key":"1"'));
+});
+
+test('second question and final Submit clicks send the correct keys once', async t => {
+  const h = await legacyHarness(t);
+  const pane = h.fake.create(), screen = await fixture('q2'), submit = await fixture('submit');
+  Object.assign(pane, { agent: 'claude', agent_status: 'working', visible: screen, text: screen });
+  await h.bridge.handle(message('/t open w1:p1', 'p2-click-open'));
+  await h.bridge.tick();
+  const b = h.store.forPane('w1:p1');
+  assert.equal(b.cardMenu?.items?.length, 4);
+  await h.bridge.handle({ kind: 'button', eventId: randomUUID(), chatId: b.chatId, topicId: b.topicId,
+    openId: 'ou_test', messageId: b.menuCardId, nonce: b.menuNonce, key: 'menu:select:1' });
+  const keys = () => h.fake.calls.filter(call => call.method === 'pane.send_keys').map(call => call.params.keys);
+  assert.deepEqual(keys(), [['down', 'enter']]);
+  Object.assign(pane, { visible: submit, text: submit });
+  h.bridge.state(b).dirty = true;
+  h.advance(2000); await h.bridge.tick();
+  const review = h.store.forPane('w1:p1');
+  assert.equal(review.cardMenu?.kind, 'numbered');
+  await h.bridge.handle({ kind: 'button', eventId: randomUUID(), chatId: review.chatId, topicId: review.topicId,
+    openId: 'ou_test', messageId: review.menuCardId, nonce: review.menuNonce, key: '1' });
+  assert.deepEqual(keys(), [['down', 'enter'], ['1']]);
+});

@@ -542,13 +542,20 @@ export class Bridge {
         // the usage panel is a popup on the desktop, so the topic card has to
         // carry the current state and the buttons that close it.
         if (binding) {
-          await this.feishu.reply(event.topicId, text);
+          const state = this.state(binding);
+          state.systemStatusRequested = true;
+          state.systemStatusText = text;
           try { await this.refresh(binding, true, false, true); await this.refreshCard(binding); }
-          catch (error) { this.reportFailure('card_refresh_failed', error); }
+          catch (error) {
+            this.reportFailure('card_refresh_failed', error);
+            // If the card could not be updated, the command still gets an answer.
+            await this.feishu.reply(event.topicId, text);
+          } finally { state.systemStatusRequested = false; }
         } else if (event.isReply) await this.feishu.reply(event.topicId, text);
         else await this.feishu.send(event.chatId, text);
         return;
       }
+      if (binding && event.kind === 'message') this.state(binding).systemStatusText = null;
       if (await this.pointToTopic(event)) return;
       const action = route(event.text, Boolean(binding));
       await this.log(event, binding, action.type, event.text ?? '');
@@ -978,7 +985,14 @@ export class Bridge {
   }
   sessionCard(card, binding) {
     const current = this.store.binding(binding.chatId, binding.topicId) ?? binding;
-    return this.tree.decorate(withSessionHeader(card, this.sessionIdentity(current)), current);
+    const decorated = this.tree.decorate(withSessionHeader(card, this.sessionIdentity(current)), current);
+    const status = this.runtime.get(binding.topicId)?.systemStatusText;
+    if (status) {
+      const escaped = clean(status).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/`/g, '`\u200b');
+      const elements = decorated.body?.elements ?? decorated.elements;
+      elements.splice(1, 0, { tag: 'markdown', content: '**状态查询**\n```text\n' + escaped + '\n```' });
+    }
+    return decorated;
   }
   async newRoot(pane, fallback, known = {}) {
     const title = topicTitle(pane, fallback), facts = await this.sessionFollow.describe(pane);
@@ -2114,6 +2128,9 @@ export class Bridge {
       ...(resume ? { note: '📍 已从终端列表恢复' } : {}) }), binding), '2.0');
     if (binding.menuSelected && !binding.inputTranscriptSeen && !state.menu?.kind)
       card.body.elements.unshift({ tag: 'markdown', content: `已选择：${binding.menuSelected.replace(/[\\`*_\[\]<>]/g, '\\$&')}` });
+    if (state.systemStatusRequested && !card.body.elements.some(element => element.behaviors?.some(behavior => behavior.value?.key === 'refresh')))
+      card.body.elements.push({ tag: 'button', width: 'fill', text: { tag: 'plain_text', content: '刷新' },
+        type: 'default', behaviors: [{ type: 'callback', value: { topic_id: binding.topicId, nonce, key: 'refresh' } }] });
     return card;
   }
   async prepareCard(binding, resume = false, nonce = randomUUID()) {
@@ -2210,7 +2227,10 @@ export class Bridge {
       if (binding.pendingMenuCard || binding.menuCardId && binding.menuCardId !== binding.cardId) return;
     }
     if (!menu.kind && !binding.pendingMenuCard) return;
-    const panes = await this.backend.list();
+    // resumeWarnings only consults panes for a resume picker. Ordinary menus
+    // already have their choices in the screen and need no second remote list.
+    const needsResumeList = menu.kind === 'list' && /resume\s+session|恢复会话/i.test(menu.title);
+    const panes = needsResumeList ? await this.backend.list() : [];
     const warnings = resumeWarnings(menu, panes, binding.paneId, state.visible);
     let pending = binding.pendingMenuCard;
     if (!pending) {
@@ -2399,7 +2419,7 @@ export class Bridge {
       const fallback = this.screenFallback(binding);
       // A previous turn must not obscure a screen-only interaction.
       if (!state.forceCurrentCard && !binding.inputTranscriptSeen && binding.inputInteraction && !binding.pendingCard && !fallback) return;
-      if (!state.forceCurrentCard && !binding.turn && !binding.pendingCard && !fallback) return;
+      if (!state.forceCurrentCard && !state.systemStatusRequested && !binding.turn && !binding.pendingCard && !fallback) return;
       if (fallback) {
         state.nextSignature = createHash('sha256').update(stripChrome(state.visible).split('\n').filter(line => line.trim()).join('\n')).digest('hex');
         state.cardPending = state.forceTurnCard || !this.inputCard(binding) || binding.cardSignature !== state.nextSignature;
@@ -2449,7 +2469,7 @@ export class Bridge {
     const turnThrottled = turnPublication && targetId && binding.cardAttemptId === targetId &&
       now - binding.cardAttemptAt < 2000;
     const ready = turnPublication ? (immediate || !turnThrottled) && now >= (state.cardRetryAt ?? 0) :
-      (immediate || (now - state.lastCard >= 1000 && now >= (state.cardRetryAt ?? 0))) &&
+      (immediate || ((state.systemStatusRequested || now - state.lastCard >= 1000) && now >= (state.cardRetryAt ?? 0))) &&
       !(!immediate && this.screenFallback(binding) && targetId && binding.cardAttemptId === targetId && now - binding.cardAttemptAt < 1000);
     if (ready && (state.cardPending || binding.pendingCard)) {
       // Startup may observe new session metadata while only retrying retirement.

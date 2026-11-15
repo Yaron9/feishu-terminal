@@ -85,6 +85,16 @@ export function detectMenu(text = '', { status, cli } = {}) {
       if (live.some(line => hint.test(line))) text = live.join('\n');
     }
   }
+  // Claude's multi-question picker keeps earlier questions in the scrollback.
+  // Parse only the last live tab panel; otherwise an old cursor/title makes
+  // the current question look ambiguous and leaves only generic arrow keys.
+  const claude = lookupCli({ agent: cli })?.cli === 'claude';
+  let claudePanel = false;
+  if (claude) {
+    const history = String(text).replace(/\r/g, '').split('\n');
+    const panel = history.findLastIndex(line => /^←\s+.*[☐☒].*\bSubmit\b.*→\s*$/iu.test(line.trim()));
+    if (panel >= 0) { text = history.slice(panel).join('\n'); claudePanel = true; }
+  }
   const rawLines = String(text).replace(/\r/g, '').split('\n');
   const lines = rawLines.map(line => stripVTControlCharacters(line).replace(/[\x00-\x08\x0b-\x1f\x7f]/g, ''));
   const hintIndex = lines.findLastIndex(line => hint.test(line));
@@ -118,7 +128,10 @@ export function detectMenu(text = '', { status, cli } = {}) {
   const question = /[?？]\s*$/.test(askTitle);
   // A selected numbered option, a live navigation footer and a question are
   // stronger evidence than an agent status that has not updated yet.
-  const liveWorkingApproval = numberedRows && selectedNumber && footer && (approval || question || titleHint.test(askTitle));
+  const reviewSubmit = claude && /^Ready to submit your answers\?$/i.test(askTitle) &&
+    lines.some(line => /^←\s+.*[☐☒].*\bSubmit\b.*→\s*$/iu.test(line.trim()));
+  const liveWorkingApproval = numberedRows && selectedNumber && (footer || reviewSubmit) &&
+    (approval || question || titleHint.test(askTitle));
   // A prompt that spells out its question and its numbered choices is a menu
   // even when the pane still reads idle: the screen itself is the evidence.
   if (status !== undefined && !['blocked', 'waiting'].includes(status) && !tableMenu && !liveWorkingApproval &&
@@ -149,7 +162,14 @@ export function detectMenu(text = '', { status, cli } = {}) {
     if (value && (chrome(value) || line.search(/\S/u) < column)) break;
     start--;
   }
-  const title = namedTitle?.trim() ?? lines.slice(0, start).filter(line => !chrome(line.trim()) && !hint.test(line)).at(-1)?.trim() ?? '';
+  // In the Claude question panel each wrapped question line starts with │.
+  // Join those lines so the phone shows the full question, not its first row.
+  const wrappedQuestion = claudePanel ? lines.slice(0, start).flatMap(line => {
+    const match = /^\s*│\s*(\S.*)$/.exec(line);
+    return match ? [match[1].trimEnd()] : [];
+  }).join('') : '';
+  const title = wrappedQuestion || (namedTitle?.trim() ??
+    lines.slice(0, start).filter(line => !chrome(line.trim()) && !hint.test(line)).at(-1)?.trim() ?? '');
   const resume = /resume\s+session|恢复会话/i.test(title) && !/Resume a previous session/i.test(title) && cli !== 'pi';
   const items = []; let cursorIndex = -1, reliable = !namedTitle || cursors.filter(row => row.index > titleIndex).length === 1;
   for (let i = start; i < end; i++) {
