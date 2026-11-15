@@ -50,6 +50,9 @@ function screenBody(binding, pane, current, visible, limit = 20000) {
 
 const menuScreenHash = (menu, text) => menu.kind === 'list' && !menu.items.length ?
   createHash('sha256').update(clean(text)).digest('hex') : null;
+// Every callback key a menu card may carry, including Claude's own
+// "Type something"/"Chat about this" controls.
+const MENU_KEY = /^menu:(?:select:\d+|confirm:\d+|other:\d+|discuss:\d+|more|back)$/;
 const selectedMenuSignature = menu => JSON.stringify([menu.kind, menu.title, menu.context ?? '',
   menu.items.map(item => item.label.replace(/^\d+\s*(?:s|m|h|d|seconds?|minutes?|hours?|days?)\s+ago\b/i, '<age>'))]);
 
@@ -168,10 +171,12 @@ export class Bridge {
     pending.unshift(trace);
     this.timingQueues.set(topicId, pending);
   }
-  emitTiming(trace, phase) {
+  emitTiming(trace, phase, extra = null) {
     if (!trace || !this.timing) return;
-    try { this.timing({ trace: trace.id, phase, at: new Date(this.now()).toISOString(), elapsedMs: this.now() - trace.receivedAt }); }
-    catch { /* telemetry must not affect a user turn */ }
+    try {
+      this.timing({ trace: trace.id, phase, at: new Date(this.now()).toISOString(), elapsedMs: this.now() - trace.receivedAt,
+        ...(extra ?? {}) });
+    } catch { /* telemetry must not affect a user turn */ }
   }
   tracePhase(inputId, phase) { this.emitTiming(this.timingInputs.get(inputId), phase); }
   traceQueuedPhase(topicId, phase) { this.emitTiming(this.timingQueues.get(topicId)?.[0], phase); }
@@ -593,10 +598,23 @@ export class Bridge {
         let text;
         try { text = await (isUsageCommand(event) ? this.readUsage() : this.readStatus()); } catch { /* sanitized */ }
         if (typeof text !== 'string' || !text.trim()) text = '状态暂时无法读取，请稍后再试。';
-        if (event.isReply) await this.feishu.reply(event.topicId, text);
+        // The usage panel is a desktop popup: the topic card must stay the way
+        // back into the conversation, so the answer lands on that card.
+        if (binding) {
+          const state = this.state(binding);
+          state.systemStatusRequested = true;
+          state.systemStatusText = text;
+          try { await this.refresh(binding, true, false, true); await this.refreshCard(binding); }
+          catch (error) {
+            this.reportFailure('card_refresh_failed', error);
+            await this.feishu.reply(event.topicId, text);
+          } finally { state.systemStatusRequested = false; }
+        } else if (event.isReply) await this.feishu.reply(event.topicId, text);
         else await this.feishu.send(event.chatId, text);
         return;
       }
+      // A new user turn retires the previous status answer on the card.
+      if (binding && event.kind === 'message') this.state(binding).systemStatusText = null;
       if (await this.pointToTopic(event)) return;
       const action = route(event.text, Boolean(binding));
       await this.log(event, binding, action.type, event.text ?? '');
@@ -1027,7 +1045,14 @@ export class Bridge {
   }
   sessionCard(card, binding) {
     const current = this.store.binding(binding.chatId, binding.topicId) ?? binding;
-    return this.tree.decorate(withSessionHeader(card, this.sessionIdentity(current)), current);
+    const decorated = this.tree.decorate(withSessionHeader(card, this.sessionIdentity(current)), current);
+    const status = this.runtime.get(binding.topicId)?.systemStatusText;
+    if (status) {
+      const escaped = clean(status).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/`/g, '`​');
+      const elements = decorated.body?.elements ?? decorated.elements;
+      elements.splice(1, 0, { tag: 'markdown', content: '**状态查询**\n```text\n' + escaped + '\n```' });
+    }
+    return decorated;
   }
   async newRoot(pane, fallback, known = {}) {
     const title = topicTitle(pane, fallback), facts = await this.sessionFollow.describe(pane);
@@ -1566,7 +1591,7 @@ export class Bridge {
     // A card callback may only carry a key the card really offers: the generic
     // allowlist stays shut on a key no menu put on screen, while a menu's own
     // option keys (a survey's "0: Dismiss" included) stay tappable.
-    const offered = /^menu:(?:select:\d+|confirm:\d+|more|back)$/.test(event.key ?? '') ||
+    const offered = MENU_KEY.test(event.key ?? '') ||
       binding?.cardMenu?.kind === 'numbered' &&
       binding.cardMenu.items.some((item, i) => (item.key ?? String(i + 1)) === event.key);
     if (event.key !== 'refresh' && !validKeys([event.key]) && !offered) {
@@ -1579,7 +1604,7 @@ export class Bridge {
     }
     if (isMenu) binding = { ...binding, cardId: binding.menuCardId, nonce: binding.menuNonce, cardCreatedAt: binding.menuCreatedAt };
     else if (binding) binding = { ...binding, cardMenu: null };
-    const menuAction = /^menu:(?:select:\d+|confirm:\d+|more|back)$/.test(event.key ?? '');
+    const menuAction = MENU_KEY.test(event.key ?? '');
     if (!binding || !binding.cardId || event.messageId !== binding.cardId || event.nonce !== binding.nonce ||
       (event.key !== 'refresh' && !validKeys([event.key]) && !(menuAction ||
         binding?.cardMenu?.kind === 'numbered' &&
@@ -1650,6 +1675,21 @@ export class Bridge {
       return;
     }
     const selection = /^menu:(select|confirm):(\d+)$/.exec(event.key);
+    // Claude's own "Type something."/"Chat about this" rows: move the cursor
+    // there but never record it as this question's answer.
+    const controlPick = /^menu:(other|discuss):(\d+)$/.exec(event.key);
+    if (controlPick) {
+      const index = Number(controlPick[2]), delta = index - menu.cursorIndex;
+      const checked = await this.readVerified(binding, () => this.backend.read(binding.paneId, { source: 'visible' }));
+      if (!sameMenu(menu, await this.liveMenu(binding, checked.read.text)) ||
+          menuScreenHash(menu, read.text) !== menuScreenHash(menu, checked.read.text)) { await this.changedCard(binding, event); return; }
+      await this.writeInput(binding, 'keys', { keys: [...Array(Math.abs(delta)).fill(delta > 0 ? 'down' : 'up'), 'enter'] });
+      this.state(binding).dirty = true;
+      await this.refresh(this.store.binding(binding.chatId, binding.topicId), true);
+      await this.feishu.reply(binding.topicId, controlPick[1] === 'other'
+        ? '请直接发一条文字作为这道题的答案。' : '已切到“先讨论”，接下来发的文字会作为讨论内容。').catch(() => {});
+      return;
+    }
     const fallbackSelection = menu.kind === 'list' && !menu.items.length && (event.key === 'enter' || selection);
     let keys = [event.key];
     if (selection || fallbackSelection) {
@@ -2130,6 +2170,9 @@ export class Bridge {
       ...(resume ? { note: '📍 已从终端列表恢复' } : {}) }), binding), '2.0');
     if (binding.menuSelected && !binding.inputTranscriptSeen && !state.menu?.kind)
       card.body.elements.unshift({ tag: 'markdown', content: `已选择：${binding.menuSelected.replace(/[\\`*_\[\]<>]/g, '\\$&')}` });
+    if (state.systemStatusRequested && !card.body.elements.some(element => element.behaviors?.some(behavior => behavior.value?.key === 'refresh')))
+      card.body.elements.push({ tag: 'button', width: 'fill', text: { tag: 'plain_text', content: '刷新' },
+        type: 'default', behaviors: [{ type: 'callback', value: { topic_id: binding.topicId, nonce, key: 'refresh' } }] });
     return card;
   }
   async prepareCard(binding, resume = false, nonce = randomUUID()) {
@@ -2225,7 +2268,17 @@ export class Bridge {
       if (binding.pendingMenuCard || binding.menuCardId && binding.menuCardId !== binding.cardId) return;
     }
     if (!menu.kind && !binding.pendingMenuCard) return;
-    const panes = await this.backend.list();
+    // resumeWarnings only consults panes for a resume picker.
+    const needsResumeList = menu.kind === 'list' && /resume\s+session|恢复会话/i.test(menu.title);
+    // The tick calls this every 250 ms while a menu is open. An unchanged menu
+    // that is already published needs no card assembly, no pane list and no
+    // verification: without this guard an open menu spins CPU and remote calls.
+    if (menu.kind && !needsResumeList && !binding.pendingMenuCard && !binding.pendingCard && !binding.menuConfirm &&
+        (binding.menuPublishedPage ?? 0) === (binding.menuPage ?? 0) &&
+        binding.menuNonce && binding.menuNonce === binding.menuPublishedNonce &&
+        (!binding.turn || binding.cardSignature === turnSignature(binding.turn)) &&
+        sameMenu(binding.cardMenu, menu) && (binding.cardMenuScreenHash ?? null) === menuScreenHash(menu, state.visible)) return;
+    const panes = needsResumeList ? await this.backend.list() : [];
     const warnings = resumeWarnings(menu, panes, binding.paneId, state.visible);
     let pending = binding.pendingMenuCard;
     if (!pending) {
@@ -2293,7 +2346,8 @@ export class Bridge {
         nonce: pending.nonce, cardCreatedAt: pending.createdAt, cardTurnId: pending.turnId ?? null,
         cardSignature: pending.cardSignature, screenCardFresh: false, cardInteraction: binding.inputInteraction ?? null,
         ...(!pending.turnId && this.turnMode(binding) ? { menuTurnContinuation: true } : {}),
-        menuCardId: id, menuNonce: pending.nonce, menuPublishedNonce: pending.nonce, menuCreatedAt: pending.createdAt,
+        menuCardId: id, menuNonce: pending.nonce, menuPublishedNonce: pending.nonce,
+        menuPublishedPage: binding.menuPage ?? 0, menuCreatedAt: pending.createdAt,
         menuSignature: pending.signature, menuPageSize: pending.pageSize, cardMenu: pending.menu,
         cardMenuScreenHash: pending.screenHash });
       state.menuRetryAt = 0; state.menuFailures = 0;
@@ -2411,7 +2465,7 @@ export class Bridge {
       const fallback = this.screenFallback(binding);
       // A previous turn must not obscure a screen-only interaction.
       if (!state.forceCurrentCard && !binding.inputTranscriptSeen && binding.inputInteraction && !binding.pendingCard && !fallback) return;
-      if (!state.forceCurrentCard && !binding.turn && !binding.pendingCard && !fallback) return;
+      if (!state.forceCurrentCard && !state.systemStatusRequested && !binding.turn && !binding.pendingCard && !fallback) return;
       if (fallback) {
         state.nextSignature = createHash('sha256').update(stripChrome(state.visible).split('\n').filter(line => line.trim()).join('\n')).digest('hex');
         state.cardPending = state.forceTurnCard || !this.inputCard(binding) || binding.cardSignature !== state.nextSignature;
@@ -2461,7 +2515,7 @@ export class Bridge {
     const turnThrottled = turnPublication && targetId && binding.cardAttemptId === targetId &&
       now - binding.cardAttemptAt < 2000;
     const ready = turnPublication ? (immediate || !turnThrottled) && now >= (state.cardRetryAt ?? 0) :
-      (immediate || (now - state.lastCard >= 1000 && now >= (state.cardRetryAt ?? 0))) &&
+      (immediate || ((state.systemStatusRequested || now - state.lastCard >= 1000) && now >= (state.cardRetryAt ?? 0))) &&
       !(!immediate && this.screenFallback(binding) && targetId && binding.cardAttemptId === targetId && now - binding.cardAttemptAt < 1000);
     if (ready && (state.cardPending || binding.pendingCard)) {
       // Startup may observe new session metadata while only retrying retirement.

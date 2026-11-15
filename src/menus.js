@@ -85,6 +85,16 @@ export function detectMenu(text = '', { status, cli } = {}) {
       if (live.some(line => hint.test(line))) text = live.join('\n');
     }
   }
+  // Claude's multi-question picker keeps earlier questions in the scrollback.
+  // Parse only the last live tab panel; otherwise an old cursor/title makes
+  // the current question look ambiguous and leaves only generic arrow keys.
+  const claude = lookupCli({ agent: cli })?.cli === 'claude';
+  let claudePanel = false;
+  if (claude) {
+    const history = String(text).replace(/\r/g, '').split('\n');
+    const panel = history.findLastIndex(line => /^←\s+.*[☐☒].*\bSubmit\b.*→\s*$/iu.test(line.trim()));
+    if (panel >= 0) { text = history.slice(panel).join('\n'); claudePanel = true; }
+  }
   const rawLines = String(text).replace(/\r/g, '').split('\n');
   const lines = rawLines.map(line => stripVTControlCharacters(line).replace(/[\x00-\x08\x0b-\x1f\x7f]/g, ''));
   const hintIndex = lines.findLastIndex(line => hint.test(line));
@@ -118,7 +128,10 @@ export function detectMenu(text = '', { status, cli } = {}) {
   const question = /[?？]\s*$/.test(askTitle);
   // A selected numbered option, a live navigation footer and a question are
   // stronger evidence than an agent status that has not updated yet.
-  const liveWorkingApproval = numberedRows && selectedNumber && footer && (approval || question || titleHint.test(askTitle));
+  const reviewSubmit = claude && /^Ready to submit your answers\?$/i.test(askTitle) &&
+    lines.some(line => /^←\s+.*[☐☒].*\bSubmit\b.*→\s*$/iu.test(line.trim()));
+  const liveWorkingApproval = numberedRows && selectedNumber && (footer || reviewSubmit) &&
+    (approval || question || titleHint.test(askTitle));
   // A prompt that spells out its question and its numbered choices is a menu
   // even when the pane still reads idle: the screen itself is the evidence.
   if (status !== undefined && !['blocked', 'waiting'].includes(status) && !tableMenu && !liveWorkingApproval &&
@@ -149,7 +162,14 @@ export function detectMenu(text = '', { status, cli } = {}) {
     if (value && (chrome(value) || line.search(/\S/u) < column)) break;
     start--;
   }
-  const title = namedTitle?.trim() ?? lines.slice(0, start).filter(line => !chrome(line.trim()) && !hint.test(line)).at(-1)?.trim() ?? '';
+  // In the Claude question panel each wrapped question line starts with │.
+  // Join those lines so the phone shows the full question, not its first row.
+  const wrappedQuestion = claudePanel ? lines.slice(0, start).flatMap(line => {
+    const match = /^\s*│\s*(\S.*)$/.exec(line);
+    return match ? [match[1].trimEnd()] : [];
+  }).join('') : '';
+  const title = wrappedQuestion || (namedTitle?.trim() ??
+    lines.slice(0, start).filter(line => !chrome(line.trim()) && !hint.test(line)).at(-1)?.trim() ?? '');
   const resume = /resume\s+session|恢复会话/i.test(title) && !/Resume a previous session/i.test(title) && cli !== 'pi';
   const items = []; let cursorIndex = -1, reliable = !namedTitle || cursors.filter(row => row.index > titleIndex).length === 1;
   for (let i = start; i < end; i++) {
@@ -176,7 +196,12 @@ export function detectMenu(text = '', { status, cli } = {}) {
     const detail = /(?:ago|yesterday|today|seconds?|minutes?|hours?|days?|刚刚|分钟前|小时前|天前|\bHEAD\b|\d.*(?:KB|MB|GB))/i.test(next);
     if (resume && !detail) { if (selected) reliable = false; continue; }
     if (selected) cursorIndex = items.length;
-    items.push({ label: selected ? cursor.label : value, sublabel: '' });
+    // Claude's own trailing rows are controls, not answers: sending Enter on
+    // "Type something." aborts the whole AskUserQuestion (tool_result:
+    // user rejected). Keep them out of the answer options.
+    const controlRow = /^\s*(?:\d+[.)、．）]\s*)?(Type something\.?|Chat about this)\s*$/i.exec(value);
+    const control = claudePanel && controlRow ? (/^type/i.test(controlRow[1]) ? 'other' : 'discuss') : null;
+    items.push({ label: selected ? cursor.label : value, sublabel: '', ...(control ? { control } : {}) });
     if (resume && detail) { items.at(-1).sublabel = next; i++; }
   }
   if (!items.length || cursorIndex < 0 || (items.length === 1 && !namedTitle)) reliable = false;
@@ -226,15 +251,21 @@ export function menuControls(menu, { page = 0, warnings = {}, confirm, pageSize 
     ['返回菜单', 'menu:back'], ['Esc 取消', 'esc'], ['刷新', 'refresh'],
   ];
   const buttons = [];
-  if (menu.items.length) {
-    const offset = (page % Math.ceil(menu.items.length / pageSize)) * pageSize;
-    menu.items.slice(offset, offset + pageSize).forEach((item, i) => {
-      const index = offset + i;
+  // Claude's "Type something."/"Chat about this" rows must never look like an
+  // answer: they move the cursor to their own row instead of choosing one.
+  const answers = menu.items.map((item, index) => ({ item, index })).filter(({ item }) => !item.control);
+  if (answers.length) {
+    const offset = (page % Math.ceil(answers.length / pageSize)) * pageSize;
+    answers.slice(offset, offset + pageSize).forEach(({ item, index }) => {
       buttons.push([warningLabel(warnings[index]) ?? item.label, `menu:select:${index}`]);
     });
-    if (menu.items.length > pageSize) buttons.push(['更多…', 'menu:more']);
+    if (answers.length > pageSize) buttons.push(['更多…', 'menu:more']);
   }
-  if (!menu.items.length || menu.items.length > pageSize) buttons.push(['↑ 上一个', 'up'], ['↓ 下一个', 'down']);
-  if (!menu.items.length) buttons.push([warningLabel(warnings[0]) ?? 'Enter 选中', 'enter']);
+  const controls = menu.items.map((item, index) => ({ item, index })).filter(({ item }) => item.control);
+  for (const { item, index } of controls) {
+    buttons.push([item.control === 'other' ? '✏️ 自己填写' : '💬 先讨论', `menu:${item.control}:${index}`]);
+  }
+  if (!answers.length || answers.length > pageSize) buttons.push(['↑ 上一个', 'up'], ['↓ 下一个', 'down']);
+  if (!answers.length) buttons.push([warningLabel(warnings[0]) ?? 'Enter 选中', 'enter']);
   return [...buttons, ['Esc 取消', 'esc'], ['刷新', 'refresh']];
 }
