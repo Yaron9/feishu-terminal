@@ -119,10 +119,12 @@ export class Bridge {
     pending.unshift(trace);
     this.timingQueues.set(topicId, pending);
   }
-  emitTiming(trace, phase) {
+  emitTiming(trace, phase, extra = null) {
     if (!trace || !this.timing) return;
-    try { this.timing({ trace: trace.id, phase, at: new Date(this.now()).toISOString(), elapsedMs: this.now() - trace.receivedAt }); }
-    catch { /* telemetry must not affect a user turn */ }
+    try {
+      this.timing({ trace: trace.id, phase, at: new Date(this.now()).toISOString(), elapsedMs: this.now() - trace.receivedAt,
+        ...(extra ?? {}) });
+    } catch { /* telemetry must not affect a user turn */ }
   }
   tracePhase(inputId, phase) { this.emitTiming(this.timingInputs.get(inputId), phase); }
   traceQueuedPhase(topicId, phase) { this.emitTiming(this.timingQueues.get(topicId)?.[0], phase); }
@@ -536,7 +538,14 @@ export class Bridge {
         let text;
         try { text = await (isUsageCommand(event) ? this.readUsage() : this.readStatus()); } catch { /* sanitized */ }
         if (typeof text !== 'string' || !text.trim()) text = '状态暂时无法读取，请稍后再试。';
-        if (event.isReply) await this.feishu.reply(event.topicId, text);
+        // The reply alone leaves the phone without a way back into the topic:
+        // the usage panel is a popup on the desktop, so the topic card has to
+        // carry the current state and the buttons that close it.
+        if (binding) {
+          await this.feishu.reply(event.topicId, text);
+          try { await this.refresh(binding, true, false, true); await this.refreshCard(binding); }
+          catch (error) { this.reportFailure('card_refresh_failed', error); }
+        } else if (event.isReply) await this.feishu.reply(event.topicId, text);
         else await this.feishu.send(event.chatId, text);
         return;
       }
@@ -1777,6 +1786,7 @@ export class Bridge {
   }
   tick({ waitForScan = true } = {}) {
     if (this.tickPending || this.stopped) return Promise.resolve();
+    const tickAt = this.now();
     this.deliveryEvents.emit('tick');
     this.tickPending = true;
     this.observeTick = (this.observeTick ?? 0) + 1;
@@ -1813,10 +1823,11 @@ export class Bridge {
       this.enqueue(async () => {
         if (!this.store.binding(binding.chatId, binding.topicId)) return;
         const state = this.state(binding);
+        const queuedMs = this.now() - tickAt;
         try {
           const interval = state.streamScreen && this.streamTurns.available() && this.now() - state.streamScreen.startedAt < 120000 &&
             (['working', 'blocked'].includes(state.status) || !binding.inputTranscriptSeen) ? 250 : 1000;
-          if (state.dirty || this.now() - state.lastRead >= interval) await this.refresh(binding, false, false, true);
+          if (state.dirty || this.now() - state.lastRead >= interval) await this.refresh(binding, false, false, true, { queuedMs });
         } catch (error) { this.reportFailure('output_refresh_failed', error); }
         // Approvals should not wait behind a slow transcript publication.
         if (state.menu?.kind) {
@@ -1982,7 +1993,7 @@ export class Bridge {
     handoff.done = true;
     await this.updateGeneration(binding, { sessionHandoff: handoff });
   }
-  async refresh(binding, force = false, forceBlocked = false, deferCard = false) {
+  async refresh(binding, force = false, forceBlocked = false, deferCard = false, meta = {}) {
     const state = this.state(binding), now = this.now();
     const [{ read: visible }, panes] = await this.readVerified(binding, () => Promise.all([
       this.backend.read(binding.paneId, { source: 'visible' }), this.backend.backend(binding.paneId).list(),
@@ -1996,6 +2007,12 @@ export class Bridge {
     let urgentMenu = detectMenu(visible.text, { status: state.status, cli: agent?.agent ?? binding.cli });
     if (binding.menuSelected && selectedMenuSignature(urgentMenu) === binding.selectedMenu && now - binding.selectedMenuAt < 5000)
       urgentMenu = detectMenu('');
+    if (urgentMenu.kind && !sameMenuChoices(previousMenu, urgentMenu)) {
+      // Timing only: a random trace id, the two delays, never screen text.
+      state.menuTiming = { id: randomUUID(), at: now };
+      this.emitTiming({ id: state.menuTiming.id, receivedAt: now - (meta.queuedMs ?? 0) }, 'menu_detected',
+        { queuedMs: meta.queuedMs ?? 0, kind: urgentMenu.kind });
+    }
     if (urgentMenu.kind && (!binding.menuCardId || !sameMenuChoices(previousMenu, urgentMenu))) {
       state.menu = urgentMenu; state.visible = visible.text; state.forceTurnCard = true; state.cardPending = true;
       try { await this.refreshCard(binding); }
@@ -2169,6 +2186,8 @@ export class Bridge {
   }
   async publishMenuCard(binding) {
     const state = this.state(binding), menu = state.menu ?? detectMenu(state.visible);
+    if (state.menuTiming && menu.kind) this.emitTiming({ id: state.menuTiming.id, receivedAt: state.menuTiming.at }, 'menu_publish_started',
+      { pendingCard: Boolean(binding.pendingCard), inline: binding.menuCardId === binding.cardId });
     if (binding.pendingCard) return;
     // Old separate menu cards must be retired using their original state machine.
     const legacy = binding.menuCardId && binding.menuCardId !== binding.cardId;
@@ -2254,6 +2273,10 @@ export class Bridge {
         await this.verify(binding);
         id = await this.feishu.reply(binding.topicId, pending.card, 'interactive', pending.uuid);
         await this.rememberCard(id, pending.card, 'menu');
+      }
+      if (state.menuTiming && pending.menu?.kind) {
+        this.emitTiming({ id: state.menuTiming.id, receivedAt: state.menuTiming.at }, 'menu_card_published',
+          { created: !pending.targetId, menuKind: pending.menu.kind });
       }
       await this.updateGeneration(binding, { pendingMenuCard: null, cardId: id, cardNonce: pending.nonce,
         nonce: pending.nonce, cardCreatedAt: pending.createdAt, cardTurnId: pending.turnId ?? null,
