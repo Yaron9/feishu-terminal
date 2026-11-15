@@ -50,7 +50,7 @@ test('hc menus, transcript turns/background tasks and live topic titles share ex
   await h.process(202, 200, 'hc:t1');
   await h.bridge.handle(message('/t open hc:t1', 'open'));
   await h.poll(); let b = h.store.forPane('hc:t1');
-  assert.equal(b.claudeSessionId, 'same'); assert.equal(b.topicRoot.text, 'Core title'); assert.ok(b.menuCardId);
+  assert.equal(b.claudeSessionId, 'same'); assert.equal(b.topicRoot.text, 'Core title · t1'); assert.ok(b.menuCardId);
   const click = { kind: 'button', eventId: randomUUID(), chatId: b.chatId, topicId: b.topicId, openId: 'ou_test',
     messageId: b.menuCardId, nonce: b.menuNonce, key: 'menu:select:1' };
   await h.bridge.handle(click); await h.bridge.handle({ ...click, eventId: randomUUID() });
@@ -65,7 +65,7 @@ test('hc menus, transcript turns/background tasks and live topic titles share ex
   await h.records([{ type: 'assistant', message: { content: 'more answer' } }, { type: 'system', subtype: 'turn_duration' }]);
   await h.poll(); b = h.store.forPane('hc:t1'); assert.equal(b.turn.settled, true); assert.equal(b.cardId, cardId);
   term.title = 'Updated title'; await h.poll(); h.advance(12000); await h.bridge.tick();
-  assert.equal(h.store.forPane('hc:t1').topicRoot.publishedTitle, 'Updated title');
+  assert.equal(h.store.forPane('hc:t1').topicRoot.publishedTitle, 'Updated title · t1');
 });
 
 test('legacy raw-ID state loads without migration while hc picker labels both backends', async t => {

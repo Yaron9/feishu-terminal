@@ -62,9 +62,11 @@ export class TerminalTree {
     return { ...value, elements: [value.elements[0], ...elements.map(e => e.tag === 'button' ?
       { tag: 'action', actions: [{ ...e, value: e.behaviors[0].value, behaviors: undefined }] } : e), ...value.elements.slice(1)] };
   }
-  root(pane, ownTitle, sessionId, known) {
-    return this.decorate(topicCard(pane, this.title(pane, ownTitle, known), undefined, sessionId, ownTitle),
-      { ...known, sessionTitle: ownTitle }, pane);
+  // The card header may carry an address suffix; the session identity line
+  // keeps the plain session name so /t info and tree rows stay comparable.
+  root(pane, ownTitle, sessionId, known, sessionTitle = ownTitle) {
+    return this.decorate(topicCard(pane, this.title(pane, ownTitle, known), undefined, sessionId, sessionTitle),
+      { ...known, sessionTitle }, pane);
   }
   async ensureLink(binding) {
     const b = this.bridge;

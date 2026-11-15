@@ -69,18 +69,18 @@ test('an untitled ssh screen terminal shows its hc name in ls, picker and topic 
   const binding = h.store.forPane(`hc:${terminal.address}`);
   assert.ok(binding);
   const root = h.feishu.calls.find(c => c.type === 'send').text;
-  assert.equal(root.header.title.content, 'NAME');
+  assert.equal(root.header.title.content, `NAME · ${terminal.address}`);
   assert.match(header(root), /会话：NAME · 编号未知/);
   assert.equal(h.bridge.state(binding).status, 'unknown');
   assert.equal(mutations(h).length, before);
   terminal.name = 'RENAMED'; h.advance(); await h.bridge.tick(); h.advance(10000); await h.bridge.tick();
-  assert.equal(h.store.forPane(binding.paneId).topicRoot.publishedTitle, 'RENAMED');
+  assert.equal(h.store.forPane(binding.paneId).topicRoot.publishedTitle, `RENAMED · ${terminal.address}`);
 });
 
 for (const cli of ['claude', 'codex', 'pi']) {
   test(`${cli} root and status card show session title and short ID; info returns the full ID without input`, async t => {
     const h = await setup(t, cli), root = h.feishu.calls.find(c => c.type === 'send');
-    assert.equal(root.text.header.title.content, 'Design session');
+    assert.equal(root.text.header.title.content, `Design session · ${h.terminal.address}`);
     assert.match(header(root.text), /会话：Design session · fixture-/);
     assert.ok(!JSON.stringify(root.text).includes(id));
     assert.equal(h.binding().sessionTitle, 'Design session');
@@ -101,12 +101,12 @@ test('title changes debounce, coalesce and respect the durable root rate limit',
   h.advance(9000); await h.bridge.tick(); assert.equal(rootPatches(h).length, 0);
   h.advance(1000); await h.bridge.tick();
   assert.equal(rootPatches(h).length, 1);
-  assert.equal(rootPatches(h)[0].card.header.title.content, 'Final');
+  assert.equal(rootPatches(h)[0].card.header.title.content, `Final · ${h.terminal.address}`);
   assert.match(header(rootPatches(h)[0].card), /会话：Final · fixture-/);
   h.terminal.title = 'Next'; h.advance(1000); await h.bridge.tick();
   h.advance(10000); await h.bridge.tick(); assert.equal(rootPatches(h).length, 1);
   h.advance(49000); await h.bridge.tick(); assert.equal(rootPatches(h).length, 2);
-  assert.equal(rootPatches(h)[1].card.header.title.content, 'Next');
+  assert.equal(rootPatches(h)[1].card.header.title.content, `Next · ${h.terminal.address}`);
   assert.deepEqual(h.errors, []);
 });
 
@@ -119,7 +119,7 @@ test('late session ID updates an unchanged root title and active status header',
   h.advance(9000); await h.bridge.tick(); assert.equal(rootPatches(h).length, 0);
   h.advance(1000); await h.bridge.tick();
   assert.equal(rootPatches(h).length, 1);
-  assert.equal(rootPatches(h)[0].card.header.title.content, 'Design session');
+  assert.equal(rootPatches(h)[0].card.header.title.content, `Design session · ${h.terminal.address}`);
   assert.match(header(rootPatches(h)[0].card), /fixture-/);
   const status = h.feishu.calls.findLast(c => c.id === h.binding().cardId);
   assert.match(header(payload(status)), /fixture-/);

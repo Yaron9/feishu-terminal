@@ -14,6 +14,16 @@ export function topicTitle(pane, fallback) {
   return title || (activityOnly && cleanTitle(fallback)) || cleanTitle(pane.name) ||
     cleanTitle(pane.agent) || cleanTitle(pane.foreground?.name) || cleanTitle(fallback) || path.split('/').pop() || '终端';
 }
+// A topic root reads "session name · hc address": the phone then shows the same
+// name as the desktop window and hc, including after a deleted topic is
+// reopened under a new root.
+export function rootTitle(pane, fallback) {
+  const base = topicTitle(pane, fallback);
+  // Only hc addresses are meaningful on the phone ("t9r"); herdr panes and
+  // fixtures keep their plain title.
+  const address = /^hc:/.test(String(pane?.pane_id ?? '')) ? String(pane.pane_id).slice(3).trim() : '';
+  return address && !base.endsWith(' · ' + address) ? `${base} · ${address}` : base;
+}
 export function topicCard(pane, title = topicTitle(pane), home = homedir(), sessionId = null, sessionTitle = title) {
   const path = String(pane.foreground_cwd || pane.cwd || '').replace(/\\/g, '/');
   const base = home.replace(/\\/g, '/').replace(/\/$/, '');

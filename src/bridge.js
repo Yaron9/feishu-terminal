@@ -20,7 +20,7 @@ import { Wake } from './wake.js';
 import { Reap } from './reap.js';
 import { TerminalTree } from './terminal-tree.js';
 import { auditRecord, appendAudit } from './store.js';
-import { topicTitle, sessionTitle, cleanTitle, listTitle } from './topics.js';
+import { topicTitle, rootTitle, sessionTitle, cleanTitle, listTitle } from './topics.js';
 import { paneLabel } from './panes.js';
 import { PanePicker } from './picker.js';
 import { detectMenu, sameMenu, sameMenuChoices, approvalContext, resumeWarnings, menuControls, menuPageSize } from './menus.js';
@@ -51,6 +51,14 @@ const menuScreenHash = (menu, text) => menu.kind === 'list' && !menu.items.lengt
   createHash('sha256').update(clean(text)).digest('hex') : null;
 const selectedMenuSignature = menu => JSON.stringify([menu.kind, menu.title, menu.context ?? '',
   menu.items.map(item => item.label.replace(/^\d+\s*(?:s|m|h|d|seconds?|minutes?|hours?|days?)\s+ago\b/i, '<age>'))]);
+// Feishu answers a PATCH against a deleted message with 230011 ("The message
+// was withdrawn"). A reply to that same root still succeeds and resurrects the
+// topic, so this code means "stop writing here", not "recreate the card".
+const WITHDRAWN_CODES = ['230011'];
+const withdrawnError = error => WITHDRAWN_CODES.includes(String(error?.code ?? ''));
+// These only mean this card cannot be updated right now; the topic still exists.
+const STALE_CARD_CODES = ['230011', '230031', '230110'];
+const staleCardError = error => STALE_CARD_CODES.includes(String(error?.code ?? ''));
 
 export class Bridge {
   constructor({ backend, herdr, feishu, store, config, now = Date.now, audit, onError = () => {}, onTerminal, adapters, sessionFollow, registry, wakeOptions, reapOptions, usageReader, statusReader, readUsage, timing }) {
@@ -591,6 +599,15 @@ export class Bridge {
         await this.feishu.reply(binding.topicId, action.kill ? '终端已关闭，话题已停止同步。' : '话题已停止同步，终端仍在 VPS 上运行。');
         return;
       }
+      if (binding?.topicWithdrawn && !['close', 'move', 'open', 'info', 'list'].includes(action.type)) {
+        // The user deleted this topic; the session keeps working, so answer in
+        // a fresh topic instead of resurrecting the deleted one.
+        const reopened = await this.reopenWithdrawn(binding);
+        if (reopened) {
+          binding = reopened; event = { ...event, topicId: reopened.topicId };
+          await this.feishu.reply(reopened.topicId, '原话题已删除，已在这里继续。');
+        } else { await this.feishu.send(binding.chatId, '原话题已删除，会话仍在运行；请在 /t 列表中重新打开。'); return; }
+      }
       if (binding && ['input', 'raw', 'keys', 'screen', 'ok', 'retry', 'retry-new', 'skip'].includes(action.type)) {
         try { await this.verify(binding); }
         catch (error) { if (error.code !== 'binding_dormant') throw error; }
@@ -995,9 +1012,15 @@ export class Bridge {
     return decorated;
   }
   async newRoot(pane, fallback, known = {}) {
+    // The stored session title stays plain; only a top-level root card shows
+    // "session · hc address", so child/parent rows and /t info keep matching
+    // the desktop session name.
+    // Stored identity keeps the plain session name; only a top-level root card
+    // renders it as "session · hc address".
     const title = topicTitle(pane, fallback), facts = await this.sessionFollow.describe(pane);
     const sessionId = (facts.sessionVerified ? facts.sessionId : null) ?? known.sessionId ?? null;
-    const card = this.tree.root(pane, title, sessionId, known), publishedTitle = card.header.title.content;
+    const display = known?.tree ? title : rootTitle(pane, fallback);
+    const card = this.tree.root(pane, display, sessionId, known, title), publishedTitle = card.header.title.content;
     return { card, session: { ...facts, sessionId, sessionSource: facts.sessionVerified ? 'verified' : known.sessionSource ?? null, sessionTitle: title },
       metadata: { schemaVersion: cardVersion(card), type: 'interactive', text: publishedTitle, publishedTitle, publishedSessionId: sessionId,
       publishedTreeHeader: JSON.stringify(this.tree.view({ ...known, sessionTitle: title }, pane)),
@@ -1013,7 +1036,9 @@ export class Bridge {
       await this.updateGeneration(binding, { topicRoot: { ...root, stopped: true } }); return;
     }
     const current = this.store.binding(binding.chatId, binding.topicId), session = this.sessionIdentity(current);
-    const ownTitle = topicTitle(pane, session.title), title = this.tree.title(pane, ownTitle, current), sessionId = session.sessionId;
+    // Same rule as newRoot: address suffix only on a top-level root card.
+    const plain = topicTitle(pane, session.title), ownTitle = current.tree ? plain : rootTitle(pane, plain);
+    const title = this.tree.title(pane, ownTitle, current), sessionId = session.sessionId;
     const treeHeader = JSON.stringify(this.tree.view(current, pane));
     const candidate = JSON.stringify([title, sessionId, treeHeader]);
     if (state.titleCandidate !== candidate) { state.titleCandidate = candidate; state.titleSince = now; }
@@ -1023,11 +1048,11 @@ export class Bridge {
     const attempted = { ...root, lastAttemptAt: now };
     await this.updateGeneration(binding, { topicRoot: attempted });
     try {
-      await this.patchCard(binding.topicId, this.tree.root(pane, ownTitle, sessionId, current), 'root');
+      await this.patchCard(binding.topicId, this.tree.root(pane, ownTitle, sessionId, current, plain), 'root');
       await this.updateGeneration(binding, { topicRoot: { ...attempted, text: title, publishedTitle: title, publishedSessionId: sessionId, publishedTreeHeader: treeHeader } });
     } catch (error) {
-      if (['230031', '230011', '230110'].includes(String(error.code)))
-        await this.updateGeneration(binding, { topicRoot: { ...attempted, stopped: true } });
+      if (withdrawnError(error)) { await this.withdrawTopic(binding); return; }
+      if (staleCardError(error)) await this.updateGeneration(binding, { topicRoot: { ...attempted, stopped: true } });
       else this.onError('topic_title_update_failed');
     }
   }
@@ -1843,6 +1868,20 @@ export class Bridge {
             (['working', 'blocked'].includes(state.status) || !binding.inputTranscriptSeen) ? 250 : 1000;
           if (state.dirty || this.now() - state.lastRead >= interval) await this.refresh(binding, false, false, true, { queuedMs });
         } catch (error) { this.reportFailure('output_refresh_failed', error); }
+        // A deleted topic never receives another message. Detection is a cheap
+        // durable check (Feishu keeps answering replies into a withdrawn
+        // thread), throttled so ordinary turns do not pay for it.
+        const live = this.store.binding(binding.chatId, binding.topicId);
+        if (live && !live.topicWithdrawn && this.now() - (state.topicCheckedAt ?? 0) >= 30000 &&
+            (state.cardPending || state.forceTurnCard || this.hasMobileNews(live))) {
+          state.topicCheckedAt = this.now();
+          await this.topicWithdrawn(live).catch(() => false);
+        }
+        // A deleted topic stays silent; the next thing the user must see opens
+        // a fresh topic titled after the session and its hc address.
+        if (this.store.binding(binding.chatId, binding.topicId)?.topicWithdrawn && this.hasMobileNews(binding)) {
+          if (await this.reopenWithdrawn(this.store.binding(binding.chatId, binding.topicId))) return;
+        }
         // Approvals should not wait behind a slow transcript publication.
         if (state.menu?.kind) {
           try { await this.refreshCard(binding); } catch (error) { this.reportFailure('card_refresh_failed', error); }
@@ -2202,9 +2241,17 @@ export class Bridge {
     }) };
   }
   async publishMenuCard(binding) {
+    if (binding.topicWithdrawn) return;
     const state = this.state(binding), menu = state.menu ?? detectMenu(state.visible);
-    if (state.menuTiming && menu.kind) this.emitTiming({ id: state.menuTiming.id, receivedAt: state.menuTiming.at }, 'menu_publish_started',
-      { pendingCard: Boolean(binding.pendingCard), inline: binding.menuCardId === binding.cardId });
+    // Once per detected menu, and only when this call really goes to Feishu:
+    // the tick calls publishMenuCard every 250 ms while a menu is open, and an
+    // unchanged menu must not fill the journal.
+    const traceMenuStart = () => {
+      if (!state.menuTiming || !menu.kind || state.menuTiming.started) return;
+      state.menuTiming.started = true;
+      this.emitTiming({ id: state.menuTiming.id, receivedAt: state.menuTiming.at }, 'menu_publish_started',
+        { pendingCard: Boolean(binding.pendingCard), inline: binding.menuCardId === binding.cardId });
+    };
     if (binding.pendingCard) return;
     // Old separate menu cards must be retired using their original state machine.
     const legacy = binding.menuCardId && binding.menuCardId !== binding.cardId;
@@ -2254,6 +2301,7 @@ export class Bridge {
     }
     if (menu.kind && this.now() < (state.menuRetryAt ?? 0)) return;
     try {
+      traceMenuStart();
       await this.verify(binding);
       const current = this.store.binding(binding.chatId, binding.topicId);
       if (current?.menuSelected && selectedMenuSignature(pending.menu) === current.selectedMenu && this.now() - current.selectedMenuAt < 5000) {
@@ -2283,9 +2331,8 @@ export class Bridge {
         try { await this.patchCard(id, pending.card, 'menu'); }
         catch (error) {
           if (state.forceCurrentCard) throw error;
-          if (!['230011', '230031', '230110'].includes(String(error.code))) throw error;
-          id = null; pending.targetId = null;
-          if (!await this.updateGeneration(binding, { pendingMenuCard: pending })) return;
+          if (withdrawnError(error) && pending.targetId === binding.topicId) { await this.withdrawTopic(binding); return; }
+          if (!staleCardError(error)) throw error;
         }
       }
       if (!id) {
@@ -2357,7 +2404,10 @@ export class Bridge {
       if (id) {
         try { await this.patchCard(id, pending.card, 'menu'); }
         catch (error) {
-          if (!['230011', '230031', '230110'].includes(String(error.code))) throw error;
+          // A withdrawn card is either the topic root (the user deleted the
+          // topic) or an ordinary reply (safe to recreate).
+          if (withdrawnError(error) && pending.targetId === binding.topicId) { await this.withdrawTopic(binding); return; }
+          if (!staleCardError(error)) throw error;
           id = null; pending.targetId = null;
           if (!await this.updateGeneration(binding, { pendingMenuCard: pending })) return;
         }
@@ -2387,7 +2437,76 @@ export class Bridge {
       throw error;
     }
   }
+  // A topic whose root message the user deleted must never be written to
+  // again: a reply into a withdrawn root resurrects the thread as a brand new
+  // "你删除了一条消息" topic. Feishu still answers this reply, so the bridge
+  // has to remember the deletion itself.
+  // What is worth a new topic after the user deleted the old one: a finished
+  // answer, a pending choice, or a queued phone message. Idle chatter is not.
+  hasMobileNews(binding) {
+    const state = this.state(binding);
+    const turn = binding.turn;
+    return Boolean(state.menu?.kind || state.status === 'blocked' ||
+      (turn && turn.settled && typeof turn.text === 'string' && turn.text.trim()) ||
+      binding.queuedInputs?.length);
+  }
+  async topicWithdrawn(binding) {
+    if (binding.topicWithdrawn) return true;
+    try {
+      const root = await this.feishu.getMessage(binding.topicId);
+      if (root?.deleted !== true) return false;
+    } catch (error) {
+      if (!WITHDRAWN_CODES.includes(String(error?.code))) return false;
+    }
+    await this.withdrawTopic(binding);
+    return true;
+  }
+  async withdrawTopic(binding) {
+    if (binding.topicWithdrawn) return;
+    const state = this.state(binding);
+    state.cardPending = false; state.forceTurnCard = false; state.forceCurrentCard = null;
+    state.menuRetryAt = 0; state.cardRetryAt = 0;
+    for (const stream of Object.values(binding.streamTurns ?? {})) stream.closed = true;
+    await this.updateGeneration(binding, { topicWithdrawn: true, pendingCard: null, pendingMenuCard: null,
+      retiredCardId: undefined, retiredCardKind: undefined, retiredCardAt: undefined, retiredCardAttempts: undefined,
+      cardId: null, cardMenu: null, menuCardId: null, menuNonce: null, menuPublishedNonce: null,
+      ...(Object.keys(binding.streamTurns ?? {}).length ? { streamTurns: binding.streamTurns } : {}) });
+    try { await this.audit(auditRecord({ topicId: binding.topicId, paneId: binding.paneId, action: 'topic_withdrawn' })); }
+    catch { /* auditing a deletion must not fail the turn */ }
+    this.onError('topic_withdrawn');
+  }
+  // The session itself is untouched. The next activity that has to reach the
+  // phone opens a fresh topic titled after the session and its hc address.
+  async reopenWithdrawn(binding) {
+    if (!binding.topicWithdrawn) return null;
+    try {
+      const panes = await this.backend.list();
+      const pane = panes.find(p => p.pane_id === binding.paneId && p.terminal_id === binding.identity?.terminalId);
+      if (!pane) return null;
+      const root = await this.newRoot(pane, undefined, binding);
+      const topicId = await this.feishu.send(binding.chatId, root.card);
+      await this.rememberCard(topicId, root.card, 'root');
+      const moved = await this.store.transaction(data => {
+        const current = data.bindings.find(b => b.chatId === binding.chatId && b.topicId === binding.topicId);
+        if (!current || !this.sameGeneration(binding, current)) return false;
+        Object.assign(current, { topicId, generation: randomUUID(), nonce: randomUUID(), cardId: null,
+          cardCreatedAt: null, cardTurnId: null, cardSignature: null, pendingCard: null, welcomePending: true,
+          cardMenu: null, menuCardId: null, menuNonce: null, menuPublishedNonce: null, pendingMenuCard: null,
+          menuSelected: null, menuSignature: null, outputBatch: null, topicWithdrawn: undefined,
+          ...root.session, topicRoot: root.metadata });
+        for (const child of data.bindings) if (child.chatId === binding.chatId && child.tree?.parentTopicId === binding.topicId)
+          Object.assign(child.tree, { parentTopicId: topicId, parentTerminalId: current.identity.terminalId });
+        return true;
+      });
+      if (!moved) return null;
+      this.runtime.delete(binding.topicId);
+      const fresh = this.store.binding(binding.chatId, topicId);
+      await this.feishu.reply(topicId, `原话题已被删除，该会话继续在这里同步：${root.metadata.text}`).catch(() => {});
+      return fresh;
+    } catch (error) { this.reportFailure('topic_reopen_failed', error); return null; }
+  }
   async publishCard(binding, immediate = false) {
+    if (binding.topicWithdrawn) return;
     const state = this.state(binding), now = this.now();
     const current = this.store.binding(binding.chatId, binding.topicId);
     if (!this.sameGeneration(binding, current)) return;
@@ -2490,7 +2609,10 @@ export class Bridge {
           try { await this.patchCard(cardId, pending.card, binding.cardTurnId ? 'turn' : 'status'); }
           catch (error) {
             if (state.forceCurrentCard) throw error;
-            if (!['230011', '230031', '230110'].includes(String(error.code))) throw error;
+            // The topic root itself was deleted: never recreate it, a reply
+            // would resurrect the thread as "你删除了一条消息".
+            if (withdrawnError(error) && cardId === binding.topicId) { await this.withdrawTopic(binding); return; }
+            if (!staleCardError(error)) throw error;
             pending.targetId = null; cardId = null;
             if (!await this.updateGeneration(binding, { pendingCard: pending })) return;
           }
@@ -2549,7 +2671,7 @@ export class Bridge {
     const current = this.store.binding(binding.chatId, binding.topicId);
     if (!this.sameGeneration(binding, current)) return;
     binding = current;
-    if (!binding || binding.frozen || !this.state(binding).verified) return;
+    if (!binding || binding.frozen || binding.topicWithdrawn || !this.state(binding).verified) return;
     await this.verify(binding);
     const state = this.state(binding);
     let batch = this.store.binding(binding.chatId, binding.topicId).outputBatch;
