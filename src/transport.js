@@ -18,12 +18,13 @@ export const DELETED_CODES = ['230011', '230031', '230110'];
 const deletedError = error => DELETED_CODES.includes(String(error?.code ?? error?.response?.data?.code ?? ''));
 // Last line of defence: nothing may be written into a topic whose root the user
 // deleted. The guard sees every send/reply/patch and can also learn about a
-// deletion from Feishu's error code. Dropping a send never fails the caller.
-export function bridgeTransport(transport, { isClosed = () => false, onDrop = () => {} } = {}) {
+// deletion from Feishu's error code. Dropping a send never fails the caller and
+// never notifies anybody.
+export function bridgeTransport(transport, { isDeleted = () => false, onDrop = () => {} } = {}) {
   for (const method of ['send', 'reply', 'patch', 'getMessage'])
     if (typeof transport?.[method] !== 'function') throw new TypeError(`Missing transport.${method}`);
   const guarded = async (target, call, fallback) => {
-    if (target && isClosed(target)) { await onDrop(target, 'closed'); return fallback; }
+    if (target && isDeleted(target)) { await onDrop(target, 'deleted'); return fallback; }
     try { return await call(); }
     catch (error) {
       if (target && deletedError(error)) { await onDrop(target, 'deleted'); return fallback; }

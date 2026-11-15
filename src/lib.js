@@ -24,13 +24,14 @@ export function createBridge({ config, transport, registry, backends, storeFile,
   // The guard is the last line before Feishu: a deleted topic is never written
   // to again, and the evidence of a deletion also closes the binding.
   const edge = bridgeTransport(transport, {
-    isClosed: topicId => Boolean(core?.closedTopics?.().has(topicId)),
+    // Only a deleted root blocks every write. Dropping is silent by design:
+    // a notice here would itself become another topic or another message.
+    isDeleted: topicId => Boolean(core?.deletedTopics?.().has(topicId)),
     onDrop: async (topicId, reason) => {
       if (!core) return;
       core.droppedSends += 1;
       try { await core.audit(auditRecord({ topicId, action: 'send_dropped', reason, hash: null })); } catch { /* ignore */ }
       await core.markClosed(topicId, reason).catch(() => {});
-      await core.closedNotice(topicId, core.bindingOfTopic(topicId)?.chatId).catch(() => {});
     },
   });
   let core, starting, stopping, stopped = false;

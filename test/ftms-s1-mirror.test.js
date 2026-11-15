@@ -63,6 +63,34 @@ async function harness(t, bindingPatch = {}) {
     textReplies: () => feishu.calls.filter(c => c.type === 'reply' && typeof c.content === 'string') };
 }
 
+test('a deleted topic gets zero replies, zero patches and never a chat-level send', async t => {
+  const h = await harness(t, { closed: true, topicWithdrawn: true, closedReason: 'deleted' });
+  const before = h.feishu.calls.length;
+  await h.bridge.handle(message('还在吗', 'd1', 'topic'));
+  await h.bridge.tick();
+  const after = h.feishu.calls.slice(before);
+  assert.equal(after.filter(c => c.type === 'reply').length, 0, 'no reply into a deleted topic');
+  assert.equal(after.filter(c => c.type === 'patch').length, 0, 'no patch into a deleted topic');
+  assert.equal(after.filter(c => c.type === 'send').length, 0, 'never send to the chat: that would open a topic');
+  assert.equal(h.runs().length, 0);
+  assert.equal(h.calls.filter(c => c.method === 'terminal.kill').length, 0);
+});
+
+test('a closed topic answers the user exactly once and never pushes a card', async t => {
+  const h = await harness(t, { closed: true, closedReason: 'session_ended' });
+  const before = h.feishu.calls.length;
+  for (const [id, text] of [['c1', '第一句'], ['c2', '第二句'], ['c3', '第三句']]) await h.bridge.handle(message(text, id, 'topic'));
+  await h.bridge.tick();
+  const after = h.feishu.calls.slice(before);
+  const notices = after.filter(c => c.type === 'reply' && typeof c.content === 'string' && c.content.includes('会话已关闭'));
+  assert.equal(notices.length, 1, 'three messages, one 会话已关闭');
+  assert.ok(notices.every(c => c.topicId === 'topic'), 'the answer stays in its own topic');
+  assert.equal(after.filter(c => c.type === 'send').length, 0, 'never send to the chat');
+  assert.equal(after.filter(c => c.type === 'patch').length, 0, 'no automatic card push into a closed topic');
+  assert.equal(h.runs().length, 0);
+  assert.equal(h.calls.filter(c => c.method === 'terminal.kill').length, 0);
+});
+
 test('a message into a closed topic answers 会话已关闭 once and never launches anything', async t => {
   const h = await harness(t, { closed: true, closedReason: 'deleted' });
   await h.bridge.handle(message('还在吗', 'm1', 'topic'));

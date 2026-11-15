@@ -128,7 +128,7 @@ export class Wake {
     // expected a wake gets the closed notice instead.
     if (this.bridge.mirror) {
       if (binding?.topicId) await this.bridge.markClosed(binding.topicId, 'no_wake');
-      if (binding?.topicId) await this.bridge.closedNotice(binding.topicId, binding.chatId);
+      if (binding?.topicId) await this.bridge.closedNotice(binding.topicId);
       return;
     }
     const b = this.bridge;

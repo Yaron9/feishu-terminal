@@ -92,9 +92,15 @@ export class Bridge {
     this.mirror = config.mirrorMode !== false;
     this.droppedSends = 0; this.closedNotices = new Map();
   }
-  // Topics whose root was deleted: no send may reach them again.
-  closedTopics() {
-    return new Set((this.store.data.bindings ?? []).filter(b => b.closed || b.topicWithdrawn).map(b => b.topicId));
+  // Only a deleted root blocks every write. A merely closed topic (session
+  // ended) still accepts the one answer to a user's message.
+  deletedTopics() {
+    return new Set((this.store.data.bindings ?? []).filter(b => b.topicWithdrawn).map(b => b.topicId));
+  }
+  // Automatic pushes (cards, streams, notices) never reach a closed topic.
+  mayPush(topicId) {
+    const binding = this.bindingOfTopic(topicId);
+    return !binding || (!binding.closed && !binding.topicWithdrawn);
   }
   bindingOfTopic(topicId) {
     return (this.store.data.bindings ?? []).find(b => b.topicId === topicId) ?? null;
@@ -107,6 +113,7 @@ export class Bridge {
       const current = data.bindings.find(b => b.chatId === binding.chatId && b.topicId === topicId);
       if (!current) return;
       Object.assign(current, { closed: true, closedAt: current.closedAt ?? this.now(), closedReason: reason,
+        ...(reason === 'deleted' ? { topicWithdrawn: true } : {}),
         dormant: true, wakePending: false, wakeTarget: null, wakeAttempt: null,
         queuedInputs: [], pendingCard: null, pendingMenuCard: null });
     });
@@ -115,15 +122,14 @@ export class Bridge {
     try { await this.audit(auditRecord({ topicId, paneId: binding.paneId, action: 'topic_closed', hash: null })); }
     catch { /* auditing must not break delivery */ }
   }
-  // Messages into a closed (or unbound) topic get exactly one line, and no more
-  // than one per topic per 10 minutes.
-  async closedNotice(topicId, chatId, reason = 'closed') {
+  // The one answer a user gets in a closed topic. It goes to that topic only:
+  // never to the chat root, because that would open a brand new topic.
+  async closedNotice(topicId) {
     const last = this.closedNotices.get(topicId) ?? -Infinity;
     if (this.now() - last < 10 * 60000) return false;
     this.closedNotices.set(topicId, this.now());
-    const text = reason === 'deleted' ? '这个话题已删除，会话仍按 hc 镜像运行。' : '会话已关闭。';
-    try { await this.feishu.reply(topicId, text); }
-    catch { try { await this.feishu.send(chatId, text); } catch { /* nothing else to try */ } }
+    try { await this.feishu.reply(topicId, '会话已关闭。'); }
+    catch { /* the topic may be gone; nothing else is ever created for it */ }
     try { await this.audit(auditRecord({ topicId, action: 'closed_notice', hash: null })); }
     catch { /* ignore */ }
     return true;
@@ -571,13 +577,12 @@ export class Bridge {
     }
     let binding = group ? this.store.binding(event.chatId, event.topicId) : null;
     try {
-      // A closed topic is a mirror that has ended: answer once and stop. This is
-      // also the path that used to start a CLI through the wake queue.
-      if (binding?.closed || binding?.topicWithdrawn) {
-        if (event.kind === 'button') { await this.closedNotice(event.topicId, event.chatId); return; }
+      // Mirror contract: a deleted topic gets nothing at all; a closed topic gets
+      // one "会话已关闭。" for the user's message and no card pushes.
+      if (binding?.topicWithdrawn || binding?.closed) {
         const action = isSystemCommand(event) ? { type: 'system' } : route(event.text, true);
         await this.log(event, binding, action.type ?? 'input', event.text ?? '');
-        await this.closedNotice(event.topicId, event.chatId);
+        if (!binding.topicWithdrawn) await this.closedNotice(event.topicId);
         return;
       }
       if (event.kind === 'button') { await this.button(event, binding); return; }
@@ -1032,6 +1037,7 @@ export class Bridge {
       createdAt: this.now(), lastAttemptAt: null, stopped: false } };
   }
   async syncTopicTitle(binding, pane) {
+    if (!this.mayPush(binding?.topicId)) return;
     const root = this.store.binding(binding.chatId, binding.topicId)?.topicRoot;
     // Legacy roots have unknown sender, edit count and administrator edit window.
     // Never infer edit eligibility from a text prefix or migrate their type.
@@ -2190,6 +2196,7 @@ export class Bridge {
     }) };
   }
   async publishMenuCard(binding) {
+    if (!this.mayPush(binding?.topicId)) return;
     const state = this.state(binding), menu = state.menu ?? detectMenu(state.visible);
     if (binding.pendingCard) return;
     // Old separate menu cards must be retired using their original state machine.
@@ -2367,6 +2374,7 @@ export class Bridge {
     }
   }
   async publishCard(binding, immediate = false) {
+    if (!this.mayPush(binding?.topicId)) return;
     const state = this.state(binding), now = this.now();
     const current = this.store.binding(binding.chatId, binding.topicId);
     if (!this.sameGeneration(binding, current)) return;
@@ -2525,6 +2533,7 @@ export class Bridge {
     }
   }
   async flush(binding) {
+    if (!this.mayPush(binding?.topicId)) return;
     const current = this.store.binding(binding.chatId, binding.topicId);
     if (!this.sameGeneration(binding, current)) return;
     binding = current;
