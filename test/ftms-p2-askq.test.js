@@ -64,3 +64,27 @@ test('second question and final Submit clicks send the correct keys once', async
     openId: 'ou_test', messageId: review.menuCardId, nonce: review.menuNonce, key: '1' });
   assert.deepEqual(keys(), [['down', 'enter'], ['1']]);
 });
+
+test('an unchanged open menu does no card work on later ticks', async t => {
+  const h = await legacyHarness(t);
+  const pane = h.fake.create(), screen = await fixture('q2');
+  Object.assign(pane, { agent: 'claude', agent_status: 'working', visible: screen, text: screen });
+  await h.bridge.handle(message('/t open w1:p1', 'spin-open'));
+  await h.bridge.tick();
+  const first = h.store.forPane('w1:p1');
+  assert.ok(first.menuCardId, 'the menu card is published once');
+  const interactive = h.feishu.calls.filter(c => c.type === 'reply' && c.msgType === 'interactive').length;
+  const patches = h.feishu.calls.filter(c => c.type === 'patch').length;
+  const lists = () => h.fake.calls.filter(c => ['pane.list', 'agent.list'].includes(String(c.method))).length;
+  const listsBefore = lists();
+  // 40 ticks ≈ 10 s of an idle, unchanged open menu.
+  for (let i = 0; i < 40; i += 1) { h.advance(250); await h.bridge.tick(); }
+  assert.equal(h.feishu.calls.filter(c => c.type === 'reply' && c.msgType === 'interactive').length, interactive,
+    'no extra menu card is sent while the menu is unchanged');
+  assert.ok(h.feishu.calls.filter(c => c.type === 'patch').length - patches <= 2,
+    'and no repeated card rebuild reaches Feishu');
+  // The menu-air-spin guard must also stop the per-tick pane list and card render.
+  // Before the guard each tick listed panes and agents for the menu itself.
+  // Measured: 20 for 40 ticks after the guard vs 88 before it (≈2.2/tick).
+  assert.ok(lists() - listsBefore <= 30, 'the open menu adds no pane list of its own: ' + (lists() - listsBefore));
+});

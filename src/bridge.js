@@ -2277,6 +2277,15 @@ export class Bridge {
     // resumeWarnings only consults panes for a resume picker. Ordinary menus
     // already have their choices in the screen and need no second remote list.
     const needsResumeList = menu.kind === 'list' && /resume\s+session|恢复会话/i.test(menu.title);
+    // The tick calls this every 250 ms while a menu is open. An unchanged menu
+    // that is already published needs no card assembly, no pane list and no
+    // verification: without this guard the open menu spins the CPU and remote
+    // calls for as long as it stays on screen.
+    if (menu.kind && !needsResumeList && !binding.pendingMenuCard && !binding.pendingCard && !binding.menuConfirm &&
+        (binding.menuPublishedPage ?? 0) === (binding.menuPage ?? 0) &&
+        binding.menuNonce && binding.menuNonce === binding.menuPublishedNonce &&
+        (!binding.turn || binding.cardSignature === turnSignature(binding.turn)) &&
+        sameMenu(binding.cardMenu, menu) && (binding.cardMenuScreenHash ?? null) === menuScreenHash(menu, state.visible)) return;
     const panes = needsResumeList ? await this.backend.list() : [];
     const warnings = resumeWarnings(menu, panes, binding.paneId, state.visible);
     let pending = binding.pendingMenuCard;
@@ -2349,7 +2358,8 @@ export class Bridge {
         nonce: pending.nonce, cardCreatedAt: pending.createdAt, cardTurnId: pending.turnId ?? null,
         cardSignature: pending.cardSignature, screenCardFresh: false, cardInteraction: binding.inputInteraction ?? null,
         ...(!pending.turnId && this.turnMode(binding) ? { menuTurnContinuation: true } : {}),
-        menuCardId: id, menuNonce: pending.nonce, menuPublishedNonce: pending.nonce, menuCreatedAt: pending.createdAt,
+        menuCardId: id, menuNonce: pending.nonce, menuPublishedNonce: pending.nonce,
+        menuPublishedPage: binding.menuPage ?? 0, menuCreatedAt: pending.createdAt,
         menuSignature: pending.signature, menuPageSize: pending.pageSize, cardMenu: pending.menu,
         cardMenuScreenHash: pending.screenHash });
       state.menuRetryAt = 0; state.menuFailures = 0;
