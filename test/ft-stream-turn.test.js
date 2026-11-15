@@ -85,3 +85,17 @@ test('transcript retains full text and associates a matched input with its new t
   const text='A'.repeat(4000);const result=turnChunks([{role:'user',text:'hello',ts:2},{role:'assistant',text}],null,{key:'claude',path:'x'},'Claude','working',[input],()=> 'fixture-hash',{now:3,terminalId:'t1'});
   const item=result.chunks.find(c=>c.turn).turn;assert.equal(item.inputId,'input-id');assert.equal(item.streamText,text);assert.equal(item.fullText,text);
 });
+
+test('an input-keyed stream entry without a turn id is closed and pruned', async t => {
+  const h = await fixture(t);
+  const binding = h.binding();
+  // What start() leaves behind when the transcript turn never adopts the key.
+  const entries = h.stream.current(binding).streamTurns;
+  entries['orphan-input'] = { turnId: null, createdAt: 0,
+    parts: [{ messageUuid: 'u', sequence: 0, text: 'stuck', closed: false, messageId: 'm-orphan', entityId: 'e-orphan' }] };
+  await h.stream.save(binding, entries);
+  const pruned = await h.stream.prune(binding, { maxAgeMs: 60000 });
+  assert.equal(pruned, true);
+  assert.equal(h.stream.current(binding).streamTurns['orphan-input'], undefined, 'no orphan entry is left behind');
+  assert.ok(h.calls.some(c => c.op === 'close' && c.id === 'e-orphan'), 'its card is closed first');
+});

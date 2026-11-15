@@ -63,6 +63,26 @@ export class StreamTurns {
   }
   // Forget the in-memory buffer of a finished topic (the durable view stays).
   release(topicId) { this.memory.delete(topicId); this.persistAt.delete(topicId); }
+  // Entries created at input time carry turnId: null and used to live forever,
+  // because pruning only removed entries whose turnId was known. Close and drop
+  // them once they are old and no longer the active stream.
+  async prune(binding, { maxAgeMs = 10 * 60000 } = {}) {
+    const b = this.bridge, current = this.current(binding);
+    if (!current) return false;
+    const entries = current.streamTurns ?? {};
+    let changed = false;
+    for (const [key, entry] of Object.entries(entries)) {
+      if (entry.turnId || key === current.streamInputId) continue;
+      if (b.now() - (entry.createdAt ?? 0) < maxAgeMs) continue;
+      for (let i = 0; i < (entry.parts ?? []).length; i += 1) {
+        const part = entry.parts[i];
+        if (part?.messageId && !part.closed) await this.operation(binding, key, i, 'close', null).catch(() => {});
+      }
+      delete entries[key]; changed = true;
+    }
+    if (!changed) return false;
+    return (await this.save(binding, entries)) !== false;
+  }
   async start(binding, key, agent = 'Claude', turnId = null) {
     const b = this.bridge;
     let current = this.current(binding);

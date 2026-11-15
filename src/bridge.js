@@ -1889,6 +1889,7 @@ export class Bridge {
         if (state.menu?.kind) {
           try { await this.refreshCard(binding); } catch (error) { this.reportFailure('card_refresh_failed', error); }
         }
+        try { await this.streamTurns.prune(binding); } catch (error) { this.reportFailure('stream_prune_failed', error); }
         try { await this.flush(binding); } catch (error) { this.reportFailure('output_flush_failed', error); }
         try { await this.refreshCard(binding); } catch (error) { this.reportFailure('card_refresh_failed', error); }
       }, `output:${binding.topicId}`)
@@ -2114,15 +2115,31 @@ export class Bridge {
     const screenStream = state.streamScreen, latest = this.store.binding(binding.chatId, binding.topicId);
     if (screenStream && this.streamTurns.available() && !menu.kind && ['working', 'blocked'].includes(state.status) &&
         latest?.streamInputId === screenStream.inputId && !(latest.turn?.inputId === screenStream.inputId && latest.turn.streamText)) {
-      const text = claudeScreenOutput(visible.text, screenStream.prefix, screenStream.beforeCount);
-      if (text && text.startsWith(screenStream.text) && text !== screenStream.text) {
+      // Screen is a preview of the part the transcript has not committed yet.
+      // When the strict extractor cannot find its anchor (long tool output
+      // scrolls it away), fall back to the live tail of the screen so the card
+      // keeps moving instead of freezing at the last transcript block.
+      const strict = claudeScreenOutput(visible.text, screenStream.prefix, screenStream.beforeCount);
+      const tail = strict ?? this.screenPreviewTail(binding, visible.text);
+      if (tail && (strict ? tail.startsWith(screenStream.text) : true) && tail !== screenStream.text &&
+          (strict || Array.from(tail).length > Array.from(screenStream.text).length)) {
         if (!screenStream.text) this.tracePhase(screenStream.inputId, 'first_screen_output');
-        await this.enqueue(() => this.streamTurns.preview(binding, screenStream.inputId, text, this.agentName('claude')), `card:${binding.topicId}`);
-        screenStream.text = text;
+        await this.enqueue(() => this.streamTurns.preview(binding, screenStream.inputId, tail, this.agentName('claude')), `card:${binding.topicId}`);
+        screenStream.text = tail;
       }
     }
     if (state.transcriptSource && force) state.forceTurnCard = true;
     if (!deferCard) await this.refreshCard(binding);
+  }
+  // The uncommitted tail: the last lines the CLI is still writing. Tool output
+  // and the prompt echo are stripped so only readable text is previewed.
+  screenPreviewTail(binding, text) {
+    const lines = stripChrome(String(text ?? '')).split('\n')
+      .map(line => line.replace(/^\s*[●⏺]\s?/, '').trimEnd())
+      .filter(line => line.trim() && !/^[❯›]/.test(line.trim()));
+    if (!lines.length) return null;
+    const tail = lines.slice(-24).join('\n');
+    return Array.from(tail).length >= 80 ? tail : null;
   }
   refreshCard(binding) {
     return this.enqueue(() => this.publishCard(binding), `card:${binding.topicId}`);
@@ -2142,7 +2159,8 @@ export class Bridge {
   }
   interactionCard(binding, pane, nonce, resume, tip = '') {
     const state = this.state(binding);
-    const liveStream = binding.streamInputId && binding.streamTurns?.[binding.streamInputId];
+    const streamView = this.streamTurns.current(binding)?.streamTurns ?? {};
+    const liveStream = binding.streamInputId && streamView[binding.streamInputId];
     if (state.menu?.kind && liveStream?.parts?.length) {
       const part = liveStream.parts.at(-1), matched = binding.turn?.inputId === binding.streamInputId;
       const turn = { ...(matched ? binding.turn : {}), agent: this.agentName(state.agent ?? binding.cli),
@@ -2150,7 +2168,7 @@ export class Bridge {
       return this.sessionCard(turnCard({ turn, raw: true, topicId: binding.topicId, nonce, screen: '', suppressMenu: true, tip }), binding);
     }
     if (this.turnMode(binding) && binding.turn && !this.screenFallback(binding) && !(state.menu?.kind && !binding.inputTranscriptSeen && binding.inputInteraction)) {
-      const streamed = binding.streamActiveKey && binding.streamTurns?.[binding.streamActiveKey]?.turnId === binding.turn.id;
+      const streamed = binding.streamActiveKey && streamView[binding.streamActiveKey]?.turnId === binding.turn.id;
       const turn = streamed ? { ...binding.turn, text: binding.streamLastText ?? '', truncated: false } : binding.turn;
       return this.sessionCard(turnCard({ turn, raw: Boolean(streamed), tip, topicId: binding.topicId, nonce, screen: state.menu?.kind ? '' : state.visible,
         suppressMenu: true, ...(resume ? { note: '📍 已从终端列表恢复' } : {}) }), binding);
@@ -2442,13 +2460,14 @@ export class Bridge {
     if (this.streamTurns.available() && !state.menu?.kind && !binding.pendingCard) {
       if (binding.streamInputId && binding.turn?.inputId !== binding.streamInputId) return;
       const key = binding.turn?.inputId ?? (binding.turn?.id ? `turn:${binding.turn.id}` : null);
-      if (key && binding.streamTurns?.[key] && binding.turn.status !== 'blocked') {
+      if (key && (this.streamTurns.current(binding)?.streamTurns ?? {})[key] && binding.turn.status !== 'blocked') {
         await this.streamTurns.publish(binding, binding.turn); return;
       }
     }
     const originalForcedCard = state.forceCurrentCard;
     if (state.menu?.kind && this.streamTurns.available()) {
-      const key = binding.streamInputId && binding.streamTurns?.[binding.streamInputId] ? binding.streamInputId : binding.streamActiveKey;
+      const view = this.streamTurns.current(binding)?.streamTurns ?? {};
+      const key = binding.streamInputId && view[binding.streamInputId] ? binding.streamInputId : binding.streamActiveKey;
       if (key) state.forceCurrentCard = await this.streamTurns.suspend(binding, key) ?? originalForcedCard;
     }
     try { await this.publishMenuCard(binding); }
