@@ -18,6 +18,7 @@ import { remoteTerminalAddress, terminalInScope } from './terminal-scope.js';
 import { SessionFollow } from './session-follow.js';
 import { Wake } from './wake.js';
 import { Reap } from './reap.js';
+import { Mirror } from './mirror.js';
 import { TerminalTree } from './terminal-tree.js';
 import { auditRecord, appendAudit } from './store.js';
 import { topicTitle, sessionTitle, cleanTitle, listTitle } from './topics.js';
@@ -82,6 +83,7 @@ export class Bridge {
     this.queues = new Map(); this.runtime = new Map(); this.pendingInputs = new Map(); this.stopped = false;
     this.followBoundWarnings = new Set();
     this.reap = new Reap(this, reapOptions);
+    this.mirrorTopics = new Mirror(this);
     this.registry = registry ?? createConfigRegistry(config);
     this.picker = new PanePicker(this);
     this.tree = new TerminalTree(this);

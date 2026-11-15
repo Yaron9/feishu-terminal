@@ -1,0 +1,102 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Bridge } from '../src/bridge.js';
+import { Store } from '../src/store.js';
+import { Backends } from '../src/backends/index.js';
+import { HcBackend } from '../src/backends/hc.js';
+import { mockFeishu, message } from './helpers.js';
+
+// S3 (mirror): one topic per hc Claude session; retitle "（已关闭）" when the
+// session ends; never mirror a non-Claude pane; no wake, no close.
+
+async function harness(t) {
+  const root = await mkdtemp(new URL('../.test-s3-', import.meta.url));
+  let time = 1_000_000;
+  const now = () => time;
+  const calls = [], panes = new Map();
+  let sequence = 0;
+  const makePane = (props = {}) => {
+    const address = `t${++sequence}`, pid = 5000 + sequence;
+    const pane = { address, pane_id: `hc:${address}`, terminal_id: `hc:core:${address}:1:${pid}`, pid, cwd: root,
+      created_ms: sequence, turn: 0, status_ms: time, state: 'live', reported: true,
+      agent: 'claude-code', status: { app: 'claude', state: 'idle' }, title: '', output: '❯ ',
+      foreground: { pid, name: 'claude', cwd: root }, labels: { source: 'feishu-terminal' }, ...props };
+    panes.set(address, pane);
+    return pane;
+  };
+  const client = {
+    async request(method, params, hello) {
+      calls.push({ method, params }); hello?.({ core: { id: 'fixture-core' } });
+      if (method === 'terminal.list') return { terminals: [...panes.values()] };
+      const pane = panes.get(String(params?.terminal ?? '').replace(/^hc:/, ''));
+      if (!pane) throw Object.assign(new Error('gone'), { code: 'not_found' });
+      if (method === 'terminal.get') return pane;
+      if (method === 'terminal.read') return { text: pane.output };
+      if (method === 'terminal.kill') { pane.state = 'finished'; return {}; }
+      if (method === 'terminal.send' || method === 'terminal.keys') return { turn: ++pane.turn };
+      throw new Error('unexpected ' + method);
+    },
+    subscribe() { return () => {}; }, close() {},
+  };
+  const backend = new Backends([new HcBackend(client)]);
+  const store = await new Store(join(root, 'state.json')).load();
+  const feishu = mockFeishu(now);
+  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], defaultCwd: root, mirrorMode: true };
+  const bridge = new Bridge({ backend, feishu, store, config, now, adapters: {}, audit: async () => {}, onError: () => {} });
+  await bridge.start({ timers: false });
+  t.after(async () => { await bridge.stop(); await rm(root, { recursive: true, force: true }); });
+  return { root, calls, panes, store, feishu, bridge, now, makePane, advance(ms) { time += ms; },
+    roots: () => feishu.calls.filter(c => c.type === 'send'),
+    patches: () => feishu.calls.filter(c => c.type === 'patch'),
+    notices: () => feishu.calls.filter(c => c.type === 'reply' && typeof c.content === 'string') };
+}
+
+test('a new Claude session opens exactly one topic titled with its session name', async t => {
+  const h = await harness(t);
+  h.makePane({ title: '手机端延迟与截断' });
+  await h.bridge.tick();
+  const roots = h.roots();
+  assert.equal(roots.length, 1, 'one topic for the new Claude session');
+  assert.equal(roots[0].content?.header?.title?.content ?? roots[0].text?.header?.title?.content, '手机端延迟与截断');
+  await h.bridge.tick();
+  assert.equal(h.roots().length, 1, 'the same session is never mirrored twice');
+});
+
+test('a session without a name falls back to its hc address; shell panes are ignored', async t => {
+  const h = await harness(t);
+  h.makePane({ title: '', agent: 'bash', status: { app: 'bash', state: 'idle' },
+    foreground: { pid: 6001, name: 'bash', cwd: h.root } });
+  await h.bridge.tick();
+  assert.equal(h.roots().length, 0, 'bash panes never get a topic');
+  h.makePane({ title: '' });
+  h.advance(6000);
+  await h.bridge.tick();
+  const roots = h.roots();
+  assert.equal(roots.length, 1);
+  assert.equal(roots[0].text?.header?.title?.content ?? roots[0].content?.header?.title?.content, 't2',
+    'an unnamed session is titled with its hc address');
+});
+
+test('an ended session gets （已关闭） in its root title and pushes stop', async t => {
+  const h = await harness(t);
+  const pane = h.makePane({ title: 'B03 lead' });
+  await h.bridge.tick();
+  const binding = h.store.forPane(pane.pane_id);
+  pane.state = 'finished';
+  h.advance(10000);
+  await h.bridge.tick();
+  const closed = h.store.forPane(pane.pane_id);
+  assert.equal(closed.closed, true, 'the binding is closed when the session ends');
+  assert.ok(closed.sessionTitle.endsWith('（已关闭）'));
+  const patched = h.patches().at(-1);
+  assert.ok(JSON.stringify(patched.card).includes('B03 lead（已关闭）'), 'root card is retitled in place');
+  const before = h.feishu.calls.length;
+  await h.bridge.tick();
+  assert.equal(h.feishu.calls.length, before, 'a closed topic receives no further pushes');
+  await h.bridge.handle(message('还在吗', 'm1', binding.topicId));
+  const notices = h.notices().filter(c => c.content.includes('会话已关闭'));
+  assert.equal(notices.length, 1, 'and answers its user exactly once');
+  assert.equal(h.calls.filter(c => c.method === 'terminal.kill').length, 0);
+});

@@ -98,6 +98,8 @@ export class Reap {
     let terminals;
     try { terminals = await hc.list(); }
     catch (error) { this.ready.clear(); b.backend.reportError(hc, error); return; }
+    // The mirror scan reuses this list: one pane.list per tick, never two.
+    try { await this.bridge.mirrorTopics?.tick(terminals); } catch (error) { this.bridge.reportFailure?.('mirror_scan_failed', error); }
     const live = new Set(terminals.map(t => t.pane_id));
     for (const id of this.ready.keys()) if (!live.has(id)) this.ready.delete(id);
     for (const terminal of terminals) {

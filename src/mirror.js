@@ -1,0 +1,102 @@
+import { randomUUID } from 'node:crypto';
+import { auditRecord } from './store.js';
+import { lookupCli } from './cli-table.js';
+import { cleanTitle } from './topics.js';
+import { clean } from './render.js';
+
+// Mirror contract: one Feishu topic per hc Claude session, created when the
+// session appears, retitled "（已关闭）" when it ends, and never pushed to again
+// afterwards. Only Claude sessions are mirrored: shell, agy and test panes are
+// left alone.
+const CLOSED_SUFFIX = '（已关闭）';
+const escape = text => clean(text ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+export class Mirror {
+  constructor(bridge, { scanMs = 5000 } = {}) {
+    Object.assign(this, { bridge, scanMs, lastScan: -Infinity });
+  }
+  claudePane(pane) {
+    return pane?.state === 'live' && lookupCli(pane)?.cli === 'claude';
+  }
+  // Session name from the CLI's own window title; the hc address otherwise.
+  title(pane) {
+    const address = String(pane.pane_id ?? '').replace(/^hc:/, '');
+    const named = cleanTitle(pane.title) || cleanTitle(pane.terminal_title_stripped);
+    // A pane whose title is only a spinner or the shell prompt has no name yet.
+    const usable = named && !/^(?:管理员|administrator)?\s*[:：]?\s*[a-z]:[\\/]/i.test(named) &&
+      !/^(?:bash|sh|zsh|node|claude|命令(?:行)?)$/i.test(named) && !/[\u2800-\u28ff]/u.test(named);
+    return usable ? named : address;
+  }
+  card(title, pane) {
+    const address = String(pane.pane_id ?? '').replace(/^hc:/, '');
+    return { schema: '2.0', config: { update_multi: true },
+      header: { title: { tag: 'plain_text', content: title } },
+      body: { elements: [{ tag: 'markdown', content: `<font color='grey'>Claude · ${escape(pane.cwd ?? '')} · ${escape(address)}</font>` },
+        { tag: 'markdown', content: '直接在这里发消息即可与这个会话对话。' }] } };
+  }
+  async tick(terminals = null) {
+    const b = this.bridge;
+    if (!b.mirror || b.stopped) return;
+    if (b.now() - this.lastScan < this.scanMs) return;
+    this.lastScan = b.now();
+    let panes;
+    try { panes = terminals ?? await b.backend.list(); } catch { return; }
+    const live = new Map(panes.filter(p => p.state === 'live').map(p => [p.pane_id, p]));
+    const bound = new Map((b.store.data.bindings ?? []).map(item => [item.paneId, item]));
+    for (const pane of live.values()) {
+      if (!this.claudePane(pane)) continue;
+      const binding = bound.get(pane.pane_id);
+      if (binding) await this.syncTitle(binding, pane);
+      else await this.open(pane);
+    }
+    for (const binding of b.store.data.bindings ?? []) {
+      if (!binding.mirror || binding.closed) continue;
+      const pane = live.get(binding.paneId);
+      if (!pane || !this.claudePane(pane)) await this.close(binding);
+    }
+  }
+  async open(pane) {
+    const b = this.bridge, chatId = b.config.chatIds?.[0];
+    if (!chatId || !b.registry.get(chatId)) return null;
+    // Never mirror the same session twice (e.g. after ft's own restart).
+    const facts = await b.sessionFollow?.describe?.(pane).catch?.(() => null) ?? null;
+    const sessionId = facts?.sessionId ?? null;
+    if (sessionId && (b.store.data.bindings ?? []).some(item => item.sessionId === sessionId)) return null;
+    if ((b.store.data.bindings ?? []).some(item => item.paneId === pane.pane_id)) return null;
+    const title = this.title(pane);
+    const topicId = await b.feishu.send(chatId, this.card(title, pane));
+    await b.store.bind({ chatId, topicId, paneId: pane.pane_id, identity: b.backend.identity(pane), cli: 'claude',
+      cwd: pane.foreground?.cwd ?? pane.cwd ?? null, sessionId, sessionSource: sessionId ? 'verified' : null,
+      sessionTitle: title, mirror: true, dormant: false, closed: false, queuedInputs: [],
+      topicRoot: { type: 'interactive', text: title, publishedTitle: title, createdAt: b.now() } });
+    try { await b.audit(auditRecord({ topicId, paneId: pane.pane_id, action: 'topic_created', hash: null })); } catch { /* ignore */ }
+    b.resubscribe?.();
+    return topicId;
+  }
+  async syncTitle(binding, pane) {
+    const b = this.bridge;
+    if (binding.closed || !binding.topicRoot?.publishedTitle) return;
+    const title = this.title(pane);
+    if (title === binding.topicRoot.publishedTitle) return;
+    try { await b.feishu.patch(binding.topicId, this.card(title, pane)); }
+    catch { return; /* a deleted root is handled by the send guard */ }
+    await b.store.update(binding.chatId, binding.topicId, {
+      sessionTitle: title, topicRoot: { ...binding.topicRoot, text: title, publishedTitle: title } });
+    try { await b.audit(auditRecord({ topicId: binding.topicId, paneId: pane.pane_id, action: 'topic_renamed', hash: null })); } catch { /* ignore */ }
+  }
+  async close(binding) {
+    const b = this.bridge;
+    const name = binding.sessionTitle || binding.topicRoot?.publishedTitle || String(binding.paneId ?? '').replace(/^hc:/, '');
+    const closedTitle = name.endsWith(CLOSED_SUFFIX) ? name : name + CLOSED_SUFFIX;
+    // Retitle first, then stop: a failed patch must not leave a live-looking topic.
+    try {
+      await b.feishu.patch(binding.topicId, this.card(closedTitle, { pane_id: binding.paneId, cwd: binding.cwd }));
+    } catch { /* deleted root: the guard closes it */ }
+    await b.store.update(binding.chatId, binding.topicId, {
+      closed: true, closedAt: b.now(), closedReason: 'session_ended', dormant: true,
+      sessionTitle: closedTitle, topicRoot: { ...(binding.topicRoot ?? {}), text: closedTitle, publishedTitle: closedTitle } });
+    const state = b.runtime.get(binding.topicId);
+    if (state) { state.cardPending = false; state.forceTurnCard = false; state.menu = null; }
+    try { await b.audit(auditRecord({ topicId: binding.topicId, paneId: binding.paneId, action: 'topic_closed', hash: null })); } catch { /* ignore */ }
+  }
+}
