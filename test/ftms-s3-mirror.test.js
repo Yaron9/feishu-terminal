@@ -213,3 +213,16 @@ test('an unchanged title is never patched, even across many scans', async t => {
   h.advance(6000); await h.bridge.tick();
   assert.equal(h.patches().length, 1, 'a second rename waits for the ten minute window');
 });
+
+test('a pane labelled ft.mirror=off is never mirrored', async t => {
+  const h = await harness(t);
+  const pane = h.makePane({ title: 'Test pane', labels: { source: 'feishu-terminal', 'ft.mirror': 'off' } });
+  for (let i = 0; i < 10; i += 1) { h.advance(6000); await h.bridge.tick(); }
+  assert.equal(h.roots().length, 0, 'no topic is created for an excluded pane');
+  assert.equal(h.patches().length, 0, 'and nothing is renamed or closed');
+  // An excluded pane that ends still produces no topic change.
+  pane.state = 'finished';
+  h.advance(6000); await h.bridge.tick();
+  assert.equal(h.patches().length, 0);
+  assert.equal(h.roots().length, 0);
+});

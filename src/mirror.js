@@ -19,6 +19,11 @@ export class Mirror {
   claudePane(pane) {
     return pane?.state === 'live' && lookupCli(pane)?.cli === 'claude';
   }
+  // A pane labelled ft.mirror=off is never mirrored: no topic, no rename, no
+  // close. Tests and throwaway panes use it so they cannot disturb the group.
+  excluded(pane) {
+    return String(pane?.labels?.['ft.mirror'] ?? '').toLowerCase() === 'off';
+  }
   // One canonical form for comparison and for the card: no control glyphs, no
   // repeated whitespace, no trailing spaces.
   normalize(text) {
@@ -67,7 +72,7 @@ export class Mirror {
       }
     }
     for (const pane of live.values()) {
-      if (!this.claudePane(pane)) continue;
+      if (!this.claudePane(pane) || this.excluded(pane)) continue;
       this.misses.delete(pane.pane_id);
       const binding = bound.get(pane.pane_id);
       if (binding) await this.syncTitle(binding, pane);
@@ -76,6 +81,7 @@ export class Mirror {
     for (const binding of b.store.data.bindings ?? []) {
       if (binding.closed || binding.cli !== 'claude') continue;
       const pane = live.get(binding.paneId);
+      if (pane && this.excluded(pane)) continue;
       // The pane ended (finished or gone): close at once.
       if (!pane || blocked.has(binding.paneId)) { this.misses.delete(binding.paneId); await this.close(binding); continue; }
       if (this.claudePane(pane)) { this.misses.delete(binding.paneId); continue; }
