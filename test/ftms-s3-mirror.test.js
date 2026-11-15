@@ -100,3 +100,62 @@ test('an ended session gets （已关闭） in its root title and pushes stop', 
   assert.equal(notices.length, 1, 'and answers its user exactly once');
   assert.equal(h.calls.filter(c => c.method === 'terminal.kill').length, 0);
 });
+
+test('a transient non-Claude read does not close a live session, two scans 10 s apart do', async t => {
+  const h = await harness(t);
+  const pane = h.makePane({ title: 'Flaky' });
+  await h.bridge.tick();
+  const binding = h.store.forPane(pane.pane_id);
+  assert.ok(binding, 'the topic was opened');
+  // One moment where the CLI is not recognised: nothing may close.
+  const realAgent = pane.agent;
+  pane.agent = 'bash'; pane.status = { app: 'bash', state: 'idle' };
+  h.advance(6000); await h.bridge.tick();
+  assert.equal(h.store.forPane(pane.pane_id).closed ?? false, false, 'one flash is not an exit');
+  pane.agent = realAgent; pane.status = { app: 'claude', state: 'idle' };
+  h.advance(6000); await h.bridge.tick();
+  assert.equal(h.store.forPane(pane.pane_id).closed ?? false, false, 'recovery clears the miss');
+  // Sustained non-Claude for more than the debounce window: closed.
+  pane.agent = 'bash'; pane.status = { app: 'bash', state: 'idle' };
+  h.advance(6000); await h.bridge.tick();
+  h.advance(12000); await h.bridge.tick();
+  assert.equal(h.store.forPane(pane.pane_id).closed, true, 'a sustained non-Claude pane is closed');
+});
+
+test('an ended pane closes at once and a user-root topic is closed without a new message', async t => {
+  const h = await harness(t);
+  const pane = h.makePane({ title: 'User topic' });
+  await h.bridge.tick();
+  const binding = h.store.forPane(pane.pane_id);
+  // Pretend this topic began from the user's own message: no card to retitle.
+  await h.store.update(binding.chatId, binding.topicId, { topicRoot: { type: 'user', text: 'hi' } });
+  const patchesBefore = h.patches().length;
+  const sendsBefore = h.feishu.calls.length;
+  pane.state = 'finished';
+  h.advance(6000); await h.bridge.tick();
+  const closed = h.store.forPane(pane.pane_id);
+  assert.equal(closed.closed, true, 'an ended pane closes on the first scan');
+  assert.equal(h.patches().length, patchesBefore, 'no title patch for a user-root topic');
+  assert.equal(h.feishu.calls.length, sendsBefore, 'and nothing is posted into it');
+});
+
+test('resuming an old session in a new pane opens a new topic', async t => {
+  const h = await harness(t);
+  const first = h.makePane({ title: 'Original' });
+  await h.bridge.tick();
+  const old = h.store.forPane(first.pane_id);
+  // The old pane ends, then the user resumes the same session in a new pane.
+  first.state = 'finished';
+  const second = h.makePane({ title: 'Resumed' });
+  h.bridge.sessionFollow = { describe: async () => ({ sessionId: 'sess-1', sessionVerified: true }) };
+  await h.store.update(old.chatId, old.topicId, { sessionId: 'sess-1' });
+  h.advance(6000); await h.bridge.tick();
+  const titles = h.roots().map(c => (c.text ?? c.content)?.header?.title?.content);
+  assert.ok(titles.includes('Resumed'), 'the new pane gets its own topic');
+  assert.equal(h.store.forPane(first.pane_id).closed, true, 'the old topic stays closed');
+  // Same session in two *live* panes stays one topic: only a live duplicate is skipped.
+  h.makePane({ title: 'Duplicate of live' });
+  h.advance(6000); await h.bridge.tick();
+  assert.equal(h.roots().filter(c => (c.text ?? c.content)?.header?.title?.content === 'Duplicate of live').length, 0,
+    'a live duplicate of the same session is not mirrored again');
+});

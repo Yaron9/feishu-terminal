@@ -12,8 +12,8 @@ const CLOSED_SUFFIX = '（已关闭）';
 const escape = text => clean(text ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 export class Mirror {
-  constructor(bridge, { scanMs = 5000 } = {}) {
-    Object.assign(this, { bridge, scanMs, lastScan: -Infinity });
+  constructor(bridge, { scanMs = 5000, closeAfterMs = 10000 } = {}) {
+    Object.assign(this, { bridge, scanMs, closeAfterMs, lastScan: -Infinity, misses: new Map() });
   }
   claudePane(pane) {
     return pane?.state === 'live' && lookupCli(pane)?.cli === 'claude';
@@ -42,26 +42,42 @@ export class Mirror {
     let panes;
     try { panes = terminals ?? await b.backend.list(); } catch { return; }
     const live = new Map(panes.filter(p => p.state === 'live').map(p => [p.pane_id, p]));
+    const blocked = new Set(panes.filter(p => p.state !== 'live').map(p => p.pane_id));
     const bound = new Map((b.store.data.bindings ?? []).map(item => [item.paneId, item]));
     for (const pane of live.values()) {
       if (!this.claudePane(pane)) continue;
+      this.misses.delete(pane.pane_id);
       const binding = bound.get(pane.pane_id);
       if (binding) await this.syncTitle(binding, pane);
-      else await this.open(pane);
+      else await this.open(pane, live);
     }
     for (const binding of b.store.data.bindings ?? []) {
-      if (!binding.mirror || binding.closed) continue;
+      if (binding.closed || binding.cli !== 'claude') continue;
       const pane = live.get(binding.paneId);
-      if (!pane || !this.claudePane(pane)) await this.close(binding);
+      // The pane ended (finished or gone): close at once.
+      if (!pane || blocked.has(binding.paneId)) { this.misses.delete(binding.paneId); await this.close(binding); continue; }
+      if (this.claudePane(pane)) { this.misses.delete(binding.paneId); continue; }
+      // Still live but not recognised as Claude: one bad observation is not an
+      // exit, so require two scans at least closeAfterMs apart.
+      const miss = this.misses.get(binding.paneId);
+      if (!miss) { this.misses.set(binding.paneId, { at: b.now(), count: 1 }); continue; }
+      miss.count += 1;
+      if (miss.count < 2 || b.now() - miss.at < this.closeAfterMs) continue;
+      this.misses.delete(binding.paneId);
+      await this.close(binding);
     }
   }
-  async open(pane) {
+  async open(pane, live = new Map()) {
     const b = this.bridge, chatId = b.config.chatIds?.[0];
     if (!chatId || !b.registry.get(chatId)) return null;
-    // Never mirror the same session twice (e.g. after ft's own restart).
     const facts = await b.sessionFollow?.describe?.(pane).catch?.(() => null) ?? null;
     const sessionId = facts?.sessionId ?? null;
-    if (sessionId && (b.store.data.bindings ?? []).some(item => item.sessionId === sessionId)) return null;
+    // A resumed session in a new pane is a new mirror topic; only a still-open
+    // binding whose pane is really running this session is a duplicate.
+    const running = sessionId ? (b.store.data.bindings ?? []).some(item =>
+      item.sessionId === sessionId && !item.closed && item.paneId !== pane.pane_id &&
+      !item.topicWithdrawn && this.claudePane(live.get(item.paneId) ?? {})) : false;
+    if (running) return null;
     if ((b.store.data.bindings ?? []).some(item => item.paneId === pane.pane_id)) return null;
     const title = this.title(pane);
     const topicId = await b.feishu.send(chatId, this.card(title, pane));
@@ -88,10 +104,13 @@ export class Mirror {
     const b = this.bridge;
     const name = binding.sessionTitle || binding.topicRoot?.publishedTitle || String(binding.paneId ?? '').replace(/^hc:/, '');
     const closedTitle = name.endsWith(CLOSED_SUFFIX) ? name : name + CLOSED_SUFFIX;
-    // Retitle first, then stop: a failed patch must not leave a live-looking topic.
-    try {
-      await b.feishu.patch(binding.topicId, this.card(closedTitle, { pane_id: binding.paneId, cwd: binding.cwd }));
-    } catch { /* deleted root: the guard closes it */ }
+    // Only a card root can be retitled. A topic that started from a user's own
+    // message is left exactly as it is: closing never posts a new message.
+    if (binding.topicRoot?.type === 'interactive') {
+      try {
+        await b.feishu.patch(binding.topicId, this.card(closedTitle, { pane_id: binding.paneId, cwd: binding.cwd }));
+      } catch { /* deleted root: the send guard closes it */ }
+    }
     await b.store.update(binding.chatId, binding.topicId, {
       closed: true, closedAt: b.now(), closedReason: 'session_ended', dormant: true,
       sessionTitle: closedTitle, topicRoot: { ...(binding.topicRoot ?? {}), text: closedTitle, publishedTitle: closedTitle } });
