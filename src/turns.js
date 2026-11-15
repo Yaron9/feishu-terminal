@@ -2,7 +2,16 @@ import { randomUUID, createHash } from 'node:crypto';
 import { clean, userCard } from './render.js';
 import { echoIndex } from './input-echo.js';
 
-const bounded = text => Array.from(clean(text)).slice(-1500).join('');
+// The transcript is the source of truth: keep the whole reply (bounded only by
+// a generous safety cap) so a long answer is published verbatim, never
+// "only the last 1500 characters".
+const TURN_LIMIT = 64000;
+// Tool summaries stay a short diagnostic aside, as before.
+const TOOL_LIMIT = 1500;
+const bounded = text => {
+  const chars = Array.from(clean(text));
+  return chars.length > TURN_LIMIT ? chars.slice(-TURN_LIMIT).join('') : chars.join('');
+};
 export const turnSignature = turn => createHash('sha256').update(JSON.stringify(turn)).digest('hex');
 export const freshTurn = (source, agent, status = 'working') => ({
   id: randomUUID(), adapter: source.key, path: source.path, agent,
@@ -51,12 +60,12 @@ export function turnChunks(items, previous, source, agent, status, inputs, input
         turn.streamText = (turn.streamText ?? turn.text ?? '') + clean(item.text);
         turn.fullText = (turn.fullText ?? turn.text ?? '') + clean(item.text);
         const text = turn.text + (turn.text ? '\n\n' : '') + clean(item.text);
-        turn.truncated ||= Array.from(text).length > 1500;
+        turn.truncated ||= Array.from(text).length > TURN_LIMIT;
         turn.text = bounded(text);
       } else {
         const tools = turn.tools + (turn.tools ? '\n' : '') + Array.from(clean(item.text).replace(/\s+/g, ' ')).slice(0, 140).join('');
         turn.toolsTruncated ||= Array.from(tools).length > 1500;
-        turn.tools = bounded(tools); turn.toolCount++;
+        turn.tools = Array.from(clean(tools)).slice(-TOOL_LIMIT).join(''); turn.toolCount++;
       }
       turn.hasOutput = true; dirty = true;
     }

@@ -278,7 +278,8 @@ test('turn text, tools and worst-case escaped blocked cards stay bounded and ret
     const items = Array.from({ length: 1000 }, () => [{ role: 'assistant', text: char.repeat(2000) }, { role: 'tool', text: char.repeat(2000) }]).flat();
     const { chunks } = turnChunks(items, null, source, 'Claude', 'blocked', [], () => '');
     assert.equal(chunks.length, 1); const turn = chunks[0].turn;
-    assert.equal(turn.toolCount, 1000); assert.equal(Array.from(turn.text).length, 1500);
+    // S5: the full reply is kept (64k safety cap) and streamed in parts.
+    assert.equal(turn.toolCount, 1000); assert.equal(Array.from(turn.text).length, 64000);
     assert.ok(Array.from(turn.tools).length <= 1500); assert.equal(turn.truncated, true);
     const card = turnCard({ turn, topicId: 'topic', nonce: 'nonce' });
     assert.ok(Buffer.byteLength(JSON.stringify(card)) < 28000, char);

@@ -10,10 +10,59 @@ export function splitStreamText(text, limit = 1200) {
 }
 
 export class StreamTurns {
-  constructor(bridge) { this.bridge = bridge; }
+  constructor(bridge) {
+    this.bridge = bridge;
+    // Streaming buffers live in memory only. bridge.json used to be rewritten
+    // for every preview/content byte, which cost ~5 MB/s of disk and half a
+    // core during a stream. Only the card ids and small offsets are persisted,
+    // and at most every few seconds.
+    this.memory = new Map();
+    this.persistAt = new Map();
+  }
   available() { return ['streamCreate', 'streamSend', 'streamContent', 'streamOpen', 'streamClose'].every(k => typeof this.bridge.feishu[k] === 'function'); }
-  current(binding) { return this.bridge.store.binding(binding.chatId, binding.topicId); }
-  async save(binding, entries) { return this.bridge.updateGeneration(binding, { streamTurns: entries }); }
+  current(binding) {
+    const snapshot = this.bridge.store.binding(binding.chatId, binding.topicId);
+    if (!snapshot) return snapshot;
+    const topicId = snapshot.topicId;
+    if (!this.memory.has(topicId)) {
+      // Rebuild a minimal view from the small durable fields after a restart.
+      // A full snapshot exists only while an operation is uncertain; otherwise
+      // the small id/offset view is enough and the transcript is re-read.
+      const full = snapshot.streamPending;
+      const saved = full?.entries ?? snapshot.streamCards ?? null;
+      this.memory.set(topicId, saved ? JSON.parse(JSON.stringify(saved)) : (snapshot.streamTurns ?? {}));
+    }
+    snapshot.streamTurns = this.memory.get(topicId);
+    return snapshot;
+  }
+  // Small, throttled durable view: ids and offsets only, never the text.
+  async save(binding, entries) {
+    const b = this.bridge;
+    if (!this.current(binding)) return false;
+    this.memory.set(binding.topicId, entries);
+    const now = b.now();
+    // Crash safety wins over the write budget: an uncertain send/reopen must be
+    // durable at once so its UUID/sequence can be retried instead of replayed.
+    const uncertain = Object.values(entries).some(entry => (entry.parts ?? []).some(part => part.pendingUncertain));
+    if (uncertain) {
+      this.persistAt.set(binding.topicId, now);
+      return (await b.updateGeneration(binding, { streamPending: { entries, at: now } })) !== false;
+    }
+    const last = this.persistAt.get(binding.topicId) ?? -Infinity;
+    if (now - last < 3000) return true;
+    this.persistAt.set(binding.topicId, now);
+    const small = {};
+    for (const [key, entry] of Object.entries(entries)) {
+      small[key] = { turnId: entry.turnId ?? null, createdAt: entry.createdAt,
+        parts: (entry.parts ?? []).map(part => ({ messageId: part.messageId ?? null, entityId: part.entityId ?? null,
+          sequence: part.sequence ?? 0, closed: Boolean(part.closed), chars: Array.from(part.text ?? '').length })) };
+    }
+    const ok = await b.updateGeneration(binding, { streamCards: small, streamPending: null });
+    if (ok === false) return false;
+    return true;
+  }
+  // Forget the in-memory buffer of a finished topic (the durable view stays).
+  release(topicId) { this.memory.delete(topicId); this.persistAt.delete(topicId); }
   async start(binding, key, agent = 'Claude', turnId = null) {
     const b = this.bridge;
     let current = this.current(binding);
@@ -89,6 +138,10 @@ export class StreamTurns {
       else if (op.kind === 'open') await b.feishu.streamOpen(part.entityId, op.sequence, op.uuid);
       else await b.feishu.streamClose(part.entityId, op.sequence, op.uuid);
     } catch (error) {
+      // The outcome is unknown now: keep the full entry so the same UUID and
+      // sequence can be retried after a restart.
+      part.pendingUncertain = true;
+      await this.save(binding, entries).catch(() => {});
       if (String(error?.code) !== '300309' || !['content', 'close'].includes(op.kind)) throw error;
       // A 300309 response confirms that this request was rejected because the
       // server has already closed streaming. Never abandon an uncertain send.
@@ -105,6 +158,7 @@ export class StreamTurns {
       return this.operation(binding, key, index, 'open', null);
     }
     part.sequence = op.sequence;
+    part.pendingUncertain = false;
     if (op.kind === 'content') { part.text = op.text; b.tracePhase?.(key, 'card_updated'); } else part.closed = op.kind === 'close';
     if (op.kind === 'open' && Object.hasOwn(op, 'resumeContent')) {
       // Save the next operation before sending it. A restart or lost reply can

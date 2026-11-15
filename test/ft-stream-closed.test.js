@@ -24,24 +24,25 @@ const turn=text=>({id:'a',inputId:'a',agent:'Claude',adapter:'claude',status:'wo
 test('a remotely closed stream reopens and preserves the current output',async t=>{
  const h=await fixture(t);await h.stream.publish(h.binding(),turn('first'));h.closeRemotely();await h.stream.publish(h.binding(),turn('first second'));
  const ops=h.calls.filter(x=>x.kind==='content'||x.kind==='open');assert.deepEqual(ops.map(x=>[x.kind,x.sequence]),[['content',1],['content',2],['open',2],['content',3]]);
- const p=h.binding().streamTurns.a.parts[0];assert.equal(p.text,'first second');assert.equal(p.pending,undefined);assert.equal(p.closed,false);
+ const p=h.stream.current(h.binding()).streamTurns.a.parts[0];assert.equal(p.text,'first second');assert.equal(p.pending,undefined);assert.equal(p.closed,false);
 });
 
 test('a lost reopen response survives restart with the original UUID and saved output',async t=>{
  const h=await fixture(t);await h.stream.publish(h.binding(),turn('before'));h.closeRemotely();h.loseOpen();await assert.rejects(h.stream.publish(h.binding(),turn('before after')));
- const pending=h.binding().streamTurns.a.parts[0].pending;assert.equal(pending.kind,'open');assert.equal(pending.resumeContent,'before after');
- h.b.store=await new Store(h.store.file).load();await new StreamTurns(h.b).publish(h.binding(),turn('before after'));
+ const pending=h.stream.current(h.binding()).streamTurns.a.parts[0].pending;assert.equal(pending.kind,'open');assert.equal(pending.resumeContent,'before after');
+ h.b.store=await new Store(h.store.file).load();const restarted=new StreamTurns(h.b);await restarted.publish(h.binding(),turn('before after'));
  const opens=h.calls.filter(x=>x.kind==='open');assert.equal(opens.length,2);assert.equal(opens[0].uuid,opens[1].uuid);assert.equal(opens[0].sequence,opens[1].sequence);
- assert.equal(h.binding().streamTurns.a.parts[0].text,'before after');
+ // Streaming text lives in memory: the restarted instance owns the new buffer.
+ assert.equal(restarted.current(h.binding()).streamTurns.a.parts[0].text,'before after');
 });
 
 test('suspending an already closed stream does not block menu publication',async t=>{
  const h=await fixture(t);await h.stream.publish(h.binding(),turn('before'));h.closeRemotely();assert.equal(await h.stream.suspend(h.binding(),'a'),'message');
- const p=h.binding().streamTurns.a.parts[0];assert.equal(p.closed,true);assert.equal(p.pending,undefined);assert.equal(p.sequence,1);
+ const p=h.stream.current(h.binding()).streamTurns.a.parts[0];assert.equal(p.closed,true);assert.equal(p.pending,undefined);assert.equal(p.sequence,1);
 });
 
 test('suspending an in-flight rejected content update retains its full text',async t=>{
- const h=await fixture(t);await h.stream.publish(h.binding(),turn('before'));h.closeRemotely();const turns=h.binding().streamTurns;turns.a.parts[0].pending={kind:'content',text:'before after',sequence:2,uuid:'pending'};
+ const h=await fixture(t);await h.stream.publish(h.binding(),turn('before'));h.closeRemotely();const turns=h.stream.current(h.binding()).streamTurns;turns.a.parts[0].pending={kind:'content',text:'before after',sequence:2,uuid:'pending'};
  await h.store.update('c','t',{streamTurns:turns});assert.equal(await h.stream.suspend(h.binding(),'a'),'message');
- const result=h.binding().streamTurns.a.parts[0];assert.equal(result.text,'before after');assert.equal(result.closed,true);assert.equal(result.pending,undefined);
+ const result=h.stream.current(h.binding()).streamTurns.a.parts[0];assert.equal(result.text,'before after');assert.equal(result.closed,true);assert.equal(result.pending,undefined);
 });

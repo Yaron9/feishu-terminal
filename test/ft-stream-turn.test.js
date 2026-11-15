@@ -36,14 +36,14 @@ test('each input gets a distinct streaming card and its own cumulative output',a
   const h=await fixture(t),a=turn('a','first'),b=turn('b','second');
   await h.stream.start(h.binding(),'a');await h.stream.publish(h.binding(),a);
   await h.stream.start(h.binding(),'b');await h.stream.publish(h.binding(),b);
-  const first=h.store.binding('c','t').streamTurns.a.parts[0],second=h.store.binding('c','t').streamTurns.b.parts[0];
+  const first=h.stream.current(h.store.binding('c','t')).streamTurns.a.parts[0],second=h.stream.current(h.store.binding('c','t')).streamTurns.b.parts[0];
   assert.notEqual(first.messageId,second.messageId);assert.equal(h.contents.get(first.entityId),'first');assert.equal(h.contents.get(second.entityId),'second');
   assert.ok(!h.contents.get(second.entityId).includes('first'));
 });
 
 test('long replies continue on new cards without loss or truncation',async t=>{
   const h=await fixture(t),text='😀汉字xyz'.repeat(600);await h.stream.publish(h.binding(),turn('long',text,{settled:true,status:'idle'}));
-  const parts=h.binding().streamTurns.long.parts;assert.ok(parts.length>1);assert.equal(parts.map(p=>h.contents.get(p.entityId)).join(''),text);
+  const parts=h.stream.current(h.binding()).streamTurns.long.parts;assert.ok(parts.length>1);assert.equal(parts.map(p=>h.contents.get(p.entityId)).join(''),text);
   assert.ok(parts.every(p=>p.closed));assert.equal(h.calls.filter(c=>c.op==='close').length,parts.length);
 });
 
@@ -51,7 +51,7 @@ test('completed stream metadata is pruned only after its turn is no longer activ
   const h=await fixture(t);await h.stream.publish(h.binding(),turn('a','finished',{settled:true,status:'idle'}));
   await h.store.update('c','t',{turn:turn('b','new')});
   await h.stream.start(h.binding(),'b');
-  assert.equal(h.binding().streamTurns.a,undefined);assert.ok(h.binding().streamTurns.b);
+  assert.equal(h.stream.current(h.binding()).streamTurns.a,undefined);assert.ok(h.stream.current(h.binding()).streamTurns.b);
 });
 
 test('uncertain send and content updates retry their original idempotency keys and sequences',async t=>{
@@ -67,13 +67,13 @@ test('an interim screen preview is not replaced by an older transcript prefix',a
   const h=await fixture(t);await h.stream.start(h.binding(),'x');await h.stream.preview(h.binding(),'x','hello world');
   await h.stream.publish(h.binding(),turn('x','hello'));assert.equal(h.calls.filter(c=>c.op==='content').length,1);
   await h.stream.publish(h.binding(),turn('x','hello world!',{settled:true,status:'idle'}));
-  const p=h.binding().streamTurns.x.parts[0];assert.equal(h.contents.get(p.entityId),'hello world!');
+  const p=h.stream.current(h.binding()).streamTurns.x.parts[0];assert.equal(h.contents.get(p.entityId),'hello world!');
 });
 
 test('a blocked card can reopen and continue with increasing CardKit sequences',async t=>{
   const h=await fixture(t);
   await h.stream.publish(h.binding(),turn('x','start',{status:'blocked'}));
-  assert.equal(h.binding().streamTurns.x.parts[0].closed,true);
+  assert.equal(h.stream.current(h.binding()).streamTurns.x.parts[0].closed,true);
   await h.stream.publish(h.binding(),turn('x','start continued'));
   const operations=h.calls.filter(c=>['content','close','open'].includes(c.op));
   assert.deepEqual(operations.map(x=>x.sequence),[1,2,3,4]);
