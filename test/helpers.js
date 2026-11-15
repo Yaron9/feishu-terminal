@@ -171,7 +171,10 @@ export async function harness(t, { BridgeClass = Bridge, ...bridgeOptions } = {}
   const now = () => time;
   const store = await new Store(join(temp, 'state.json')).load();
   const feishu = mockFeishu(now), audits = [], errors = [];
-  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], defaultCwd: '/tmp', stateFile: store.file, auditFile: join(temp, 'audit.jsonl') };
+  // Legacy harness: these suites exercise pre-mirror behaviour (wake, handoff,
+  // legacy title sync). Mirror behaviour has its own suites with mirrorMode: true.
+  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], defaultCwd: '/tmp', mirrorMode: false,
+    stateFile: store.file, auditFile: join(temp, 'audit.jsonl') };
   const makeBridge = state => new BridgeClass({ herdr: new HerdrClient({ endpoint: fake.endpoint, timeoutMs: 300, reconnectMs: 10 }), feishu,
     store: state, config, now, audit: async record => audits.push(record), onError: code => errors.push(code), ...bridgeOptions });
   let bridge = makeBridge(store); feishu.deliver = event => bridge.accept(event); await bridge.start({ timers: false });

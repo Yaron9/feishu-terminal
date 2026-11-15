@@ -196,3 +196,20 @@ test('startup never retitles existing topics; a real rename afterwards does', as
   h.advance(6000); await h.bridge.tick();
   assert.equal(h.patches().length, 1, 'and not repeated while the name is unchanged');
 });
+
+test('an unchanged title is never patched, even across many scans', async t => {
+  const h = await harness(t);
+  const pane = h.makePane({ title: 'Stable name' });
+  await h.store.bind({ chatId: 'oc_test', topicId: 'existing', paneId: pane.pane_id, identity: { terminalId: 'hc:t1' },
+    cli: 'claude', cwd: h.root, dormant: false, sessionTitle: 'Stable name',
+    topicRoot: { type: 'interactive', text: 'Stable name', publishedTitle: 'Stable name' } });
+  for (let i = 0; i < 20; i += 1) { h.advance(6000); await h.bridge.tick(); }
+  assert.equal(h.patches().length, 0, '20 scans of an unchanged title produce zero PATCH');
+  // A genuine change is patched once and then rate limited for ten minutes.
+  pane.title = 'Renamed once';
+  h.advance(6000); await h.bridge.tick();
+  assert.equal(h.patches().length, 1);
+  pane.title = 'Renamed twice';
+  h.advance(6000); await h.bridge.tick();
+  assert.equal(h.patches().length, 1, 'a second rename waits for the ten minute window');
+});

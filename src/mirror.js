@@ -13,10 +13,16 @@ const escape = text => clean(text ?? '').replace(/&/g, '&amp;').replace(/</g, '&
 
 export class Mirror {
   constructor(bridge, { scanMs = 5000, closeAfterMs = 10000 } = {}) {
-    Object.assign(this, { bridge, scanMs, closeAfterMs, lastScan: -Infinity, misses: new Map(), baseline: null, titleSeen: new Map() });
+    Object.assign(this, { bridge, scanMs, closeAfterMs, lastScan: -Infinity, misses: new Map(), baseline: null,
+      titleSeen: new Map(), lastRenameAt: new Map(), renameEveryMs: 10 * 60000 });
   }
   claudePane(pane) {
     return pane?.state === 'live' && lookupCli(pane)?.cli === 'claude';
+  }
+  // One canonical form for comparison and for the card: no control glyphs, no
+  // repeated whitespace, no trailing spaces.
+  normalize(text) {
+    return String(text ?? '').replace(/[⠀-⣿]/gu, '').replace(/\s+/gu, ' ').trim();
   }
   // Session name from the CLI's own window title; the hc address otherwise.
   title(pane) {
@@ -25,7 +31,7 @@ export class Mirror {
     // A pane whose title is only a spinner or the shell prompt has no name yet.
     const usable = named && !/^(?:管理员|administrator)?\s*[:：]?\s*[a-z]:[\\/]/i.test(named) &&
       !/^(?:bash|sh|zsh|node|claude|命令(?:行)?)$/i.test(named) && !/[\u2800-\u28ff]/u.test(named);
-    return usable ? named : address;
+    return this.normalize(usable ? named : address);
   }
   card(title, pane) {
     const address = String(pane.pane_id ?? '').replace(/^hc:/, '');
@@ -113,12 +119,16 @@ export class Mirror {
     // a real change after that.
     if (!this.titleSeen.has(pane.pane_id)) { this.titleSeen.set(pane.pane_id, title); return; }
     if (this.titleSeen.get(pane.pane_id) === title) return;
-    if (title === binding.topicRoot.publishedTitle) { this.titleSeen.set(pane.pane_id, title); return; }
     this.titleSeen.set(pane.pane_id, title);
+    if (this.normalize(title) === this.normalize(binding.topicRoot.publishedTitle)) return;
+    // At most one rename per topic per ten minutes, whatever else changes.
+    const last = this.lastRenameAt.get(binding.topicId) ?? -Infinity;
+    if (b.now() - last < this.renameEveryMs) return;
+    this.lastRenameAt.set(binding.topicId, b.now());
     try { await b.feishu.patch(binding.topicId, this.card(title, pane)); }
     catch { return; /* a deleted root is handled by the send guard */ }
     await b.store.update(binding.chatId, binding.topicId, {
-      sessionTitle: title, topicRoot: { ...binding.topicRoot, text: title, publishedTitle: title } });
+      sessionTitle: title, topicRoot: { ...binding.topicRoot, text: title, publishedTitle: this.normalize(title) } });
     try { await b.audit(auditRecord({ topicId: binding.topicId, paneId: pane.pane_id, action: 'topic_renamed', hash: null })); } catch { /* ignore */ }
   }
   async close(binding, { silent = false } = {}) {

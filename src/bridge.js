@@ -1039,6 +1039,9 @@ export class Bridge {
       createdAt: this.now(), lastAttemptAt: null, stopped: false } };
   }
   async syncTopicTitle(binding, pane) {
+    // Mirror mode has a single title authority (Mirror.syncTitle). Two writers
+    // reverted each other's title and produced one PATCH per minute forever.
+    if (this.mirror) return;
     if (!this.mayPush(binding?.topicId)) return;
     const root = this.store.binding(binding.chatId, binding.topicId)?.topicRoot;
     // Legacy roots have unknown sender, edit count and administrator edit window.
