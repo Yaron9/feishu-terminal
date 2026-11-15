@@ -181,3 +181,18 @@ test('the startup sweep closes stale Claude bindings without a single PATCH', as
   h.advance(6000); await h.bridge.tick();
   assert.equal(h.patches().length, 1, 'a real exit after startup is retitled once');
 });
+
+test('startup never retitles existing topics; a real rename afterwards does', async t => {
+  const h = await harness(t);
+  const pane = h.makePane({ title: 'Current name' });
+  await h.store.bind({ chatId: 'oc_test', topicId: 'existing', paneId: pane.pane_id, identity: { terminalId: 'hc:t1' },
+    cli: 'claude', cwd: h.root, dormant: false, sessionTitle: 'Old name',
+    topicRoot: { type: 'interactive', text: 'Old name', publishedTitle: 'Old name' } });
+  h.advance(6000); await h.bridge.tick();
+  assert.equal(h.patches().length, 0, 'the first scan only records the name');
+  pane.title = 'Renamed later';
+  h.advance(6000); await h.bridge.tick();
+  assert.equal(h.patches().length, 1, 'a genuine rename is patched once');
+  h.advance(6000); await h.bridge.tick();
+  assert.equal(h.patches().length, 1, 'and not repeated while the name is unchanged');
+});

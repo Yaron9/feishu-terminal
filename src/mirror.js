@@ -13,7 +13,7 @@ const escape = text => clean(text ?? '').replace(/&/g, '&amp;').replace(/</g, '&
 
 export class Mirror {
   constructor(bridge, { scanMs = 5000, closeAfterMs = 10000 } = {}) {
-    Object.assign(this, { bridge, scanMs, closeAfterMs, lastScan: -Infinity, misses: new Map(), baseline: null });
+    Object.assign(this, { bridge, scanMs, closeAfterMs, lastScan: -Infinity, misses: new Map(), baseline: null, titleSeen: new Map() });
   }
   claudePane(pane) {
     return pane?.state === 'live' && lookupCli(pane)?.cli === 'claude';
@@ -49,6 +49,9 @@ export class Mirror {
     // them all back to the phone.
     if (!this.baseline) {
       this.baseline = new Set((b.store.data.bindings ?? []).filter(item => item.cli === 'claude').map(item => item.paneId));
+      // Remember each live session's title as it is now: renaming those would
+      // bump dozens of old topics on the first scan after a deploy.
+      for (const [paneId, pane] of live) if (this.claudePane(pane)) this.titleSeen.set(paneId, this.title(pane));
       for (const binding of b.store.data.bindings ?? []) {
         if (binding.closed || binding.cli !== 'claude') continue;
         const pane = live.get(binding.paneId);
@@ -106,7 +109,12 @@ export class Mirror {
     const b = this.bridge;
     if (binding.closed || !binding.topicRoot?.publishedTitle) return;
     const title = this.title(pane);
-    if (title === binding.topicRoot.publishedTitle) return;
+    // The first observation of a session only records its name; a PATCH is for
+    // a real change after that.
+    if (!this.titleSeen.has(pane.pane_id)) { this.titleSeen.set(pane.pane_id, title); return; }
+    if (this.titleSeen.get(pane.pane_id) === title) return;
+    if (title === binding.topicRoot.publishedTitle) { this.titleSeen.set(pane.pane_id, title); return; }
+    this.titleSeen.set(pane.pane_id, title);
     try { await b.feishu.patch(binding.topicId, this.card(title, pane)); }
     catch { return; /* a deleted root is handled by the send guard */ }
     await b.store.update(binding.chatId, binding.topicId, {
