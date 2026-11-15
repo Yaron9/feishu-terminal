@@ -196,7 +196,12 @@ export function detectMenu(text = '', { status, cli } = {}) {
     const detail = /(?:ago|yesterday|today|seconds?|minutes?|hours?|days?|刚刚|分钟前|小时前|天前|\bHEAD\b|\d.*(?:KB|MB|GB))/i.test(next);
     if (resume && !detail) { if (selected) reliable = false; continue; }
     if (selected) cursorIndex = items.length;
-    items.push({ label: selected ? cursor.label : value, sublabel: '' });
+    // Claude's own trailing rows are controls, not answers: sending Enter on
+    // "Type something." aborts the whole AskUserQuestion (tool_result:
+    // user rejected). Keep them out of the answer options.
+    const controlRow = /^\s*(?:\d+[.)、．）]\s*)?(Type something\.?|Chat about this)\s*$/i.exec(value);
+    const control = claudePanel && controlRow ? (/^type/i.test(controlRow[1]) ? 'other' : 'discuss') : null;
+    items.push({ label: selected ? cursor.label : value, sublabel: '', ...(control ? { control } : {}) });
     if (resume && detail) { items.at(-1).sublabel = next; i++; }
   }
   if (!items.length || cursorIndex < 0 || (items.length === 1 && !namedTitle)) reliable = false;
@@ -246,15 +251,21 @@ export function menuControls(menu, { page = 0, warnings = {}, confirm, pageSize 
     ['返回菜单', 'menu:back'], ['Esc 取消', 'esc'], ['刷新', 'refresh'],
   ];
   const buttons = [];
-  if (menu.items.length) {
-    const offset = (page % Math.ceil(menu.items.length / pageSize)) * pageSize;
-    menu.items.slice(offset, offset + pageSize).forEach((item, i) => {
-      const index = offset + i;
+  // Claude's "Type something."/"Chat about this" rows must never look like an
+  // answer: they move the cursor to their own row instead of choosing one.
+  const answers = menu.items.map((item, index) => ({ item, index })).filter(({ item }) => !item.control);
+  if (answers.length) {
+    const offset = (page % Math.ceil(answers.length / pageSize)) * pageSize;
+    answers.slice(offset, offset + pageSize).forEach(({ item, index }) => {
       buttons.push([warningLabel(warnings[index]) ?? item.label, `menu:select:${index}`]);
     });
-    if (menu.items.length > pageSize) buttons.push(['更多…', 'menu:more']);
+    if (answers.length > pageSize) buttons.push(['更多…', 'menu:more']);
   }
-  if (!menu.items.length || menu.items.length > pageSize) buttons.push(['↑ 上一个', 'up'], ['↓ 下一个', 'down']);
-  if (!menu.items.length) buttons.push([warningLabel(warnings[0]) ?? 'Enter 选中', 'enter']);
+  const controls = menu.items.map((item, index) => ({ item, index })).filter(({ item }) => item.control);
+  for (const { item, index } of controls) {
+    buttons.push([item.control === 'other' ? '✏️ 自己填写' : '💬 先讨论', `menu:${item.control}:${index}`]);
+  }
+  if (!answers.length || answers.length > pageSize) buttons.push(['↑ 上一个', 'up'], ['↓ 下一个', 'down']);
+  if (!answers.length) buttons.push([warningLabel(warnings[0]) ?? 'Enter 选中', 'enter']);
   return [...buttons, ['Esc 取消', 'esc'], ['刷新', 'refresh']];
 }

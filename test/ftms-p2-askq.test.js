@@ -88,3 +88,31 @@ test('an unchanged open menu does no card work on later ticks', async t => {
   // Measured: 20 for 40 ticks after the guard vs 88 before it (≈2.2/tick).
   assert.ok(lists() - listsBefore <= 30, 'the open menu adds no pane list of its own: ' + (lists() - listsBefore));
 });
+
+test('Claude control rows are never answer options on the phone card', async t => {
+  const q2 = await fixture('q2');
+  const menu = detectMenu(q2, { status: 'working', cli: 'claude' });
+  assert.equal(menu.items.length, 4);
+  assert.equal(menu.items[2].control, 'other', '"Type something." is a control');
+  assert.equal(menu.items[3].control, 'discuss', '"Chat about this" is a control');
+  const keys = menuElements({ menu, topicId: 'fixture', nonce: 'n' })
+    .flatMap(element => (element.behaviors ?? []).map(behavior => behavior.value.key));
+  assert.deepEqual(keys.filter(key => key.startsWith('menu:select:')), ['menu:select:0', 'menu:select:1']);
+  assert.ok(keys.includes('menu:other:2'));
+  assert.ok(keys.includes('menu:discuss:3'));
+  assert.ok(!keys.includes('menu:select:2'), 'selecting "Type something" aborted the whole form in production');
+});
+
+test('tapping "自己填写" moves the cursor there without recording an answer', async t => {
+  const h = await legacyHarness(t);
+  const pane = h.fake.create(), screen = await fixture('q2');
+  Object.assign(pane, { agent: 'claude', agent_status: 'working', visible: screen, text: screen });
+  await h.bridge.handle(message('/t open w1:p1', 'control-open'));
+  await h.bridge.tick();
+  const b = h.store.forPane('w1:p1');
+  await h.bridge.handle({ kind: 'button', eventId: randomUUID(), chatId: b.chatId, topicId: b.topicId,
+    openId: 'ou_test', messageId: b.menuCardId, nonce: b.menuNonce, key: 'menu:other:2' });
+  const sent = h.fake.calls.filter(call => call.method === 'pane.send_keys').map(call => call.params.keys);
+  assert.deepEqual(sent, [['down', 'down', 'enter']]);
+  assert.equal(h.store.forPane('w1:p1').menuSelected ?? null, null, 'no choice is recorded for a control row');
+});

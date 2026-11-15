@@ -56,6 +56,9 @@ const selectedMenuSignature = menu => JSON.stringify([menu.kind, menu.title, men
 // topic, so this code means "stop writing here", not "recreate the card".
 const WITHDRAWN_CODES = ['230011'];
 const withdrawnError = error => WITHDRAWN_CODES.includes(String(error?.code ?? ''));
+// Every callback key a menu card may carry, including Claude's own
+// "Type something"/"Chat about this" controls.
+const MENU_KEY = /^menu:(?:select:\d+|confirm:\d+|other:\d+|discuss:\d+|more|back)$/;
 // These only mean this card cannot be updated right now; the topic still exists.
 const STALE_CARD_CODES = ['230011', '230031', '230110'];
 const staleCardError = error => STALE_CARD_CODES.includes(String(error?.code ?? ''));
@@ -1587,7 +1590,7 @@ export class Bridge {
     // A card callback may only carry a key the card really offers: the generic
     // allowlist stays shut on a key no menu put on screen, while a menu's own
     // option keys (a survey's "0: Dismiss" included) stay tappable.
-    const offered = /^menu:(?:select:\d+|confirm:\d+|more|back)$/.test(event.key ?? '') ||
+    const offered = MENU_KEY.test(event.key ?? '') ||
       binding?.cardMenu?.kind === 'numbered' &&
       binding.cardMenu.items.some((item, i) => (item.key ?? String(i + 1)) === event.key);
     if (event.key !== 'refresh' && !validKeys([event.key]) && !offered) {
@@ -1600,7 +1603,7 @@ export class Bridge {
     }
     if (isMenu) binding = { ...binding, cardId: binding.menuCardId, nonce: binding.menuNonce, cardCreatedAt: binding.menuCreatedAt };
     else if (binding) binding = { ...binding, cardMenu: null };
-    const menuAction = /^menu:(?:select:\d+|confirm:\d+|more|back)$/.test(event.key ?? '');
+    const menuAction = MENU_KEY.test(event.key ?? '');
     if (!binding || !binding.cardId || event.messageId !== binding.cardId || event.nonce !== binding.nonce ||
       (event.key !== 'refresh' && !validKeys([event.key]) && !(menuAction ||
         binding?.cardMenu?.kind === 'numbered' &&
@@ -1671,6 +1674,21 @@ export class Bridge {
       return;
     }
     const selection = /^menu:(select|confirm):(\d+)$/.exec(event.key);
+    // Claude's own "Type something."/"Chat about this" rows: move the cursor
+    // there, but never treat it as this question's answer.
+    const controlPick = /^menu:(other|discuss):(\d+)$/.exec(event.key);
+    if (controlPick) {
+      const index = Number(controlPick[2]), delta = index - menu.cursorIndex;
+      const fresh = await this.readVerified(binding, () => this.backend.read(binding.paneId, { source: 'visible' }));
+      if (!sameMenu(menu, await this.liveMenu(binding, fresh.read.text)) ||
+          menuScreenHash(menu, read.text) !== menuScreenHash(menu, fresh.read.text)) { await this.changedCard(binding, event); return; }
+      await this.writeInput(binding, 'keys', { keys: [...Array(Math.abs(delta)).fill(delta > 0 ? 'down' : 'up'), 'enter'] });
+      this.state(binding).dirty = true;
+      await this.refresh(this.store.binding(binding.chatId, binding.topicId), true);
+      await this.feishu.reply(binding.topicId, controlPick[1] === 'other'
+        ? '请直接发一条文字作为这道题的答案。' : '已切到“先讨论”，接下来发的文字会作为讨论内容。').catch(() => {});
+      return;
+    }
     const fallbackSelection = menu.kind === 'list' && !menu.items.length && (event.key === 'enter' || selection);
     let keys = [event.key];
     if (selection || fallbackSelection) {
