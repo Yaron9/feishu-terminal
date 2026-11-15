@@ -206,7 +206,7 @@ export class Bridge {
   recentMemberTopic(chatId, member) {
     let best = null, at = -Infinity;
     for (const binding of this.store.list()) {
-      if (!this.inScope(binding.paneId) || binding.chatId !== chatId || binding.frozen || (binding.needs_check && binding.queuedInputs?.length) ||
+      if (!this.inScope(binding.paneId) || binding.chatId !== chatId || binding.frozen || binding.topicWithdrawn || (binding.needs_check && binding.queuedInputs?.length) ||
           (binding.member ?? null) !== member) continue;
       const when = binding.lastInputAt ?? binding.topicRoot?.createdAt ?? 0;
       if (when >= at) { at = when; best = binding; }
@@ -233,7 +233,7 @@ export class Bridge {
         member: binding.memberName ?? binding.member ?? null, cli: binding.cli || 'shell', title,
         // A frozen binding has lost its pane identity and must be reopened from
         // /t ls; it cannot be attached, so it is not offered as live.
-        state: binding.dormant || binding.frozen ? 'dormant' : 'live',
+        state: binding.topicWithdrawn || binding.dormant || binding.frozen ? 'dormant' : 'live',
         paneId: binding.paneId ?? null,
         lastInputAt: binding.lastInputAt ?? binding.topicRoot?.createdAt ?? null });
     }
