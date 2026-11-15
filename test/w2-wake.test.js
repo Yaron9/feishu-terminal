@@ -54,7 +54,9 @@ async function harness(t, { cli = 'pi', known = true, ready = 'idle', labels, on
   const store = await new Store(join(home, 'state.json')).load(), feishu = mockFeishu(now);
   const backend = new Backends([new HcBackend(client)]);
   const follow = new SessionFollow({ home, procRoot: join(home, 'absent-proc'), now, sleep: async ms => { time += ms; } });
-  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], defaultCwd: cwd,
+  // Legacy wake machinery: production mirrors sessions and never wakes, so
+  // these tests opt back into the old behaviour explicitly.
+  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], defaultCwd: cwd, mirrorMode: false,
     ...(labels ? { groups: { oc_test: { labels } } } : {}) };
   const bridge = new Bridge({ backend, feishu, store, config, now, adapters: {}, sessionFollow: follow,
     audit: async () => {}, onError: error => errors.push(error), onTerminal,

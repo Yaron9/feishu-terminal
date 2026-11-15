@@ -2,6 +2,8 @@ import { CLI_TABLE, lookupCli } from './cli-table.js';
 import { detectMenu } from './menus.js';
 
 const missing = error => ['not_found', 'pane_not_found'].includes(error.code);
+// Claude's usage-limit wait: "Continuing automatically at 2pm · Esc to cancel".
+const usageWaitScreen = /(?:usage limit reached|continuing automatically|额度.{0,6}(?:用尽|限制)|resets?\s+at\s+\d)/i;
 const local = id => /^hc:t[a-zA-Z0-9]+$/.test(id);
 
 export class Reap {
@@ -28,7 +30,9 @@ export class Reap {
       (binding.sessionHandoff && !binding.sessionHandoff.done));
   }
   screenVeto(terminal, text) {
-    return Boolean(detectMenu(text).kind || lookupCli(terminal)?.backgroundScreen?.test(text));
+    // A CLI waiting on the usage limit is not idle: reaping it would kill a
+    // session that resumes by itself (P1 incident).
+    return Boolean(detectMenu(text).kind || usageWaitScreen.test(text) || lookupCli(terminal)?.backgroundScreen?.test(text));
   }
   owned(terminal) {
     return terminal.labels?.['ft.woken'] === '1' ||

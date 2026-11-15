@@ -28,7 +28,8 @@ export async function coreHarness(t, { sessionFollow = 'newest', survive = false
     kill(pid, signal) { kills.push({ pid, signal }); onKill(pid, signal); if (!survive) {
       unlinkSync(join(proc, String(pid), 'comm')); unlinkSync(join(proc, String(pid), 'stat'));
     } } });
-  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], defaultCwd: cwd, sessionFollow,
+  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], mirrorMode: false, // legacy wake/launch machinery is opt-in
+    defaultCwd: cwd, sessionFollow,
     stateFile: store.file, auditFile: join(root, 'audit.jsonl') };
   const bridge = new Bridge({ backend, feishu, store, config, now, adapters: { claude: new ClaudeTranscript({ home: root, procRoot: proc }) },
     sessionFollow: follow, audit: async r => { audits.push(r); await auditHook(r); }, onError: e => errors.push(e) });

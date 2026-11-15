@@ -128,7 +128,8 @@ async function harness(t, { groupCli = 'codex', timeoutMs = 20000, labels, membe
   const store = await new Store(join(home, 'state.json')).load(), feishu = mockFeishu(now);
   const backend = new Backends([new HcBackend(client)]);
   const follow = new SessionFollow({ home, procRoot: join(home, 'absent-proc'), now, sleep: async ms => { time += ms; } });
-  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], defaultCwd: 'C:\\fixture\\default',
+  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], mirrorMode: false, // legacy wake/launch machinery is opt-in
+    defaultCwd: 'C:\\fixture\\default',
     groups: { oc_test: { cwd, ...(groupCli ? { cli: groupCli } : {}), ...(labels ? { labels } : {}), ...(members ? { members } : {}) } } };
   const bridge = new Bridge({ backend, feishu, store, config, now, adapters: {}, sessionFollow: follow,
     audit: async record => audits.push(record), onError: error => errors.push(error), onTerminal,

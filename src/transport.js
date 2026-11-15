@@ -13,13 +13,29 @@ import { markCard } from './events.js';
  * No resource download, chat-info, delete or separate topic API is used by the core.
  * threadMessages is a standalone selftest helper, not a required core operation.
  */
-export function bridgeTransport(transport) {
+// Feishu answers a write to a deleted/withdrawn message with one of these.
+export const DELETED_CODES = ['230011', '230031', '230110'];
+const deletedError = error => DELETED_CODES.includes(String(error?.code ?? error?.response?.data?.code ?? ''));
+// Last line of defence: nothing may be written into a topic whose root the user
+// deleted. The guard sees every send/reply/patch and can also learn about a
+// deletion from Feishu's error code. Dropping a send never fails the caller.
+export function bridgeTransport(transport, { isClosed = () => false, onDrop = () => {} } = {}) {
   for (const method of ['send', 'reply', 'patch', 'getMessage'])
     if (typeof transport?.[method] !== 'function') throw new TypeError(`Missing transport.${method}`);
+  const guarded = async (target, call, fallback) => {
+    if (target && isClosed(target)) { await onDrop(target, 'closed'); return fallback; }
+    try { return await call(); }
+    catch (error) {
+      if (target && deletedError(error)) { await onDrop(target, 'deleted'); return fallback; }
+      throw error;
+    }
+  };
+  const dropped = id => id ?? 'om_dropped_' + String(Date.now());
   return {
     send: (chatId, content, uuid) => transport.send(chatId, markCard(content), uuid),
-    reply: (topicId, content, type, uuid) => transport.reply(topicId, markCard(content), type, uuid),
-    patch: (id, card) => transport.patch(id, markCard(card)),
+    reply: (topicId, content, type, uuid) => guarded(topicId,
+      () => transport.reply(topicId, markCard(content), type, uuid), dropped()),
+    patch: (id, card) => guarded(id, () => transport.patch(id, markCard(card)), undefined),
     getMessage: id => transport.getMessage(id),
     ...(typeof transport.streamCreate === 'function' && typeof transport.streamSend === 'function' &&
       typeof transport.streamContent === 'function' && typeof transport.streamOpen === 'function' && typeof transport.streamClose === 'function' ? {

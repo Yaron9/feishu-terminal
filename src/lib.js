@@ -1,6 +1,7 @@
 import { Bridge } from './bridge.js';
 import { Store } from './store.js';
 import { bridgeTransport } from './transport.js';
+import { auditRecord } from './store.js';
 import { normalizeEvent } from './events.js';
 import { isSystemCommand } from './status-commands.js';
 export { createConfigRegistry } from './registry.js';
@@ -20,7 +21,18 @@ export { createBackends } from './backends/index.js';
  */
 export function createBridge({ config, transport, registry, backends, storeFile, auditFile, log = () => {}, clock = Date.now, usageReader, statusReader, onTerminal, timing }) {
   if (!storeFile || !auditFile || !backends || !registry) throw new TypeError('storeFile, auditFile, backends and registry are required');
-  const edge = bridgeTransport(transport);
+  // The guard is the last line before Feishu: a deleted topic is never written
+  // to again, and the evidence of a deletion also closes the binding.
+  const edge = bridgeTransport(transport, {
+    isClosed: topicId => Boolean(core?.closedTopics?.().has(topicId)),
+    onDrop: async (topicId, reason) => {
+      if (!core) return;
+      core.droppedSends += 1;
+      try { await core.audit(auditRecord({ topicId, action: 'send_dropped', reason, hash: null })); } catch { /* ignore */ }
+      await core.markClosed(topicId, reason).catch(() => {});
+      await core.closedNotice(topicId, core.bindingOfTopic(topicId)?.chatId).catch(() => {});
+    },
+  });
   let core, starting, stopping, stopped = false;
   const dispatch = async (raw, wait) => {
     if (!core || stopped) return false;

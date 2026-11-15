@@ -52,7 +52,8 @@ async function harness(t) {
   const store = await new Store(join(home, 'state.json')).load(), feishu = mockFeishu(now);
   const backend = new Backends([new HcBackend(client)]);
   const follow = new SessionFollow({ home, procRoot: join(home, 'absent-proc'), now, sleep: async ms => { time += ms; } });
-  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], defaultCwd: cwd,
+  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], mirrorMode: false, // legacy wake/launch machinery is opt-in
+    defaultCwd: cwd,
     groups: { oc_test: { project: 'w16', cwd, cli: 'pi' } } };
   const bridge = new Bridge({ backend, feishu, store, config, now, adapters: {}, sessionFollow: follow,
     audit: async () => {}, onError: error => errors.push(error),

@@ -173,7 +173,8 @@ async function harness(t, { cli = 'pi', idleMinutes, labels = { 'ft.woken': '1',
   };
   const backend = new Backends([new HcBackend(client)]), terminal = create();
   const store = await new Store(join(root, 'state.json')).load(), feishu = mockFeishu(now);
-  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], defaultCwd: root,
+  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], mirrorMode: false, // legacy wake/launch machinery is opt-in
+    defaultCwd: root,
     sessionFollow: 'warn', ...(idleMinutes === undefined ? {} : { idleMinutes }) };
   const follow = new SessionFollow({ home: root, procRoot: join(root, 'absent') });
   const bridge = new Bridge({ backend, feishu, store, config, now, sessionFollow: follow, adapters: {},

@@ -47,7 +47,8 @@ async function harness(t) {
   const store = await new Store(join(home, 'state.json')).load(), feishu = mockFeishu(now);
   const backend = new Backends([new HcBackend(client)]);
   const follow = new SessionFollow({ home, procRoot: join(home, 'absent-proc'), now, sleep: async ms => { time += ms; } });
-  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], defaultCwd: cwd,
+  // Session-follow handoff is legacy: mirror mode never retargets a topic.
+  const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], defaultCwd: cwd, mirrorMode: false,
     groups: { oc_test: { cwd, cli: 'codex' } } };
   const bridge = new Bridge({ backend, feishu, store, config, now, adapters: {}, sessionFollow: follow,
     audit: async () => {}, onError: error => errors.push(error),

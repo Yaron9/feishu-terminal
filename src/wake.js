@@ -124,6 +124,13 @@ export class Wake {
     await this.ensure(binding);
   }
   async ensure(binding, { wait = true, card = true } = {}) {
+    // Mirror mode: ft never launches or resumes a session. Any caller that
+    // expected a wake gets the closed notice instead.
+    if (this.bridge.mirror) {
+      if (binding?.topicId) await this.bridge.markClosed(binding.topicId, 'no_wake');
+      if (binding?.topicId) await this.bridge.closedNotice(binding.topicId, binding.chatId);
+      return;
+    }
     const b = this.bridge;
     binding = b.store.binding(binding.chatId, binding.topicId);
     if (!binding || binding.frozen || b.inScope?.(binding.paneId) === false) return;

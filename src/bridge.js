@@ -86,6 +86,47 @@ export class Bridge {
     this.picker = new PanePicker(this);
     this.tree = new TerminalTree(this);
     this.adapters = adapters ?? this.createAdapters();
+    // Mirror contract (S1): Feishu only mirrors hc sessions. ft never wakes,
+    // resumes or retargets a session, never kills a pane, and never writes into
+    // a topic whose root the user deleted.
+    this.mirror = config.mirrorMode !== false;
+    this.droppedSends = 0; this.closedNotices = new Map();
+  }
+  // Topics whose root was deleted: no send may reach them again.
+  closedTopics() {
+    return new Set((this.store.data.bindings ?? []).filter(b => b.closed || b.topicWithdrawn).map(b => b.topicId));
+  }
+  bindingOfTopic(topicId) {
+    return (this.store.data.bindings ?? []).find(b => b.topicId === topicId) ?? null;
+  }
+  // One durable state change per topic: closed, with an audit line.
+  async markClosed(topicId, reason) {
+    const binding = this.bindingOfTopic(topicId);
+    if (!binding || (binding.closed && binding.closedReason === reason)) return;
+    await this.store.transaction(data => {
+      const current = data.bindings.find(b => b.chatId === binding.chatId && b.topicId === topicId);
+      if (!current) return;
+      Object.assign(current, { closed: true, closedAt: current.closedAt ?? this.now(), closedReason: reason,
+        dormant: true, wakePending: false, wakeTarget: null, wakeAttempt: null,
+        queuedInputs: [], pendingCard: null, pendingMenuCard: null });
+    });
+    const state = this.runtime.get(topicId);
+    if (state) { state.cardPending = false; state.forceTurnCard = false; state.menu = null; }
+    try { await this.audit(auditRecord({ topicId, paneId: binding.paneId, action: 'topic_closed', hash: null })); }
+    catch { /* auditing must not break delivery */ }
+  }
+  // Messages into a closed (or unbound) topic get exactly one line, and no more
+  // than one per topic per 10 minutes.
+  async closedNotice(topicId, chatId, reason = 'closed') {
+    const last = this.closedNotices.get(topicId) ?? -Infinity;
+    if (this.now() - last < 10 * 60000) return false;
+    this.closedNotices.set(topicId, this.now());
+    const text = reason === 'deleted' ? '这个话题已删除，会话仍按 hc 镜像运行。' : '会话已关闭。';
+    try { await this.feishu.reply(topicId, text); }
+    catch { try { await this.feishu.send(chatId, text); } catch { /* nothing else to try */ } }
+    try { await this.audit(auditRecord({ topicId, action: 'closed_notice', hash: null })); }
+    catch { /* ignore */ }
+    return true;
   }
   // Timings use random local trace IDs only; no topic, message or text is logged.
   traceEvent(event, receivedAt) {
@@ -530,6 +571,15 @@ export class Bridge {
     }
     let binding = group ? this.store.binding(event.chatId, event.topicId) : null;
     try {
+      // A closed topic is a mirror that has ended: answer once and stop. This is
+      // also the path that used to start a CLI through the wake queue.
+      if (binding?.closed || binding?.topicWithdrawn) {
+        if (event.kind === 'button') { await this.closedNotice(event.topicId, event.chatId); return; }
+        const action = isSystemCommand(event) ? { type: 'system' } : route(event.text, true);
+        await this.log(event, binding, action.type ?? 'input', event.text ?? '');
+        await this.closedNotice(event.topicId, event.chatId);
+        return;
+      }
       if (event.kind === 'button') { await this.button(event, binding); return; }
       if (systemCommand) {
         await this.log(event, binding, isUsageCommand(event) ? 'usage' : 'health');
@@ -951,8 +1001,9 @@ export class Bridge {
       }
       if (!exited(terminal)) return false;
     }
-    // CLI gone: close the shell that wrapped it, if one survived.
-    if (terminal.state === 'live') { try { await hc.close(binding.paneId); } catch { /* reap reclaims it later */ } }
+    // CLI gone: close the shell that wrapped it, if one survived. Mirror mode
+    // never closes a pane.
+    if (terminal.state === 'live' && !this.mirror) { try { await hc.close(binding.paneId); } catch { /* reap reclaims it later */ } }
     return true;
   }
   async pointToTopic(event) {
@@ -1820,7 +1871,8 @@ export class Bridge {
         .catch(() => this.onError('binding_recovery_failed'));
     }
     for (const snapshot of this.store.list().filter(b => this.registry.get(b.chatId))) {
-      await this.enqueue(() => this.wake.tick(this.store.binding(snapshot.chatId, snapshot.topicId)), snapshot.topicId)
+      // Mirror mode never wakes a session.
+      if (!this.mirror) await this.enqueue(() => this.wake.tick(this.store.binding(snapshot.chatId, snapshot.topicId)), snapshot.topicId)
         .catch(() => this.onError('wake_retry_failed'));
       // Input, output and card work all drain before the atomic retarget.
       await this.enqueue(() => this.enqueue(() => this.enqueue(async () => {
@@ -1828,7 +1880,9 @@ export class Bridge {
         if (!binding || binding.wakeTarget || binding.wakeAttempt?.phase === 'launching') return;
         if (this.config.sessionFollow === 'warn') return;
         if (binding.sessionHandoff && !binding.sessionHandoff.done) {
-          await this.finishHandoff(binding); return;
+          // Mirror mode sends no handoff notice: the topic simply keeps its name.
+          if (!this.mirror) await this.finishHandoff(binding);
+          return;
         }
         if (!binding.claudeSessionId && binding.transcript?.adapter === 'claude') {
           const sessionId = await this.sessionFollow.sessionIdOf(binding.transcript.cursor?.pid);
@@ -1861,6 +1915,9 @@ export class Bridge {
             }
           }
         }
+        // Following a session into another pane (and the notice it posts) is
+        // exactly the noise the mirror contract removes.
+        if (this.mirror) return;
         const followedSession = binding.sessionId ?? binding.claudeSessionId;
         if (!followedSession || (['codex', 'pi'].includes(binding.cli) && binding.sessionSource !== 'verified')) return;
         const candidates = await this.sessionFollow.candidates(followedSession);
