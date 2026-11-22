@@ -258,6 +258,40 @@ test('openTopic waits for an in-flight headless run, then resumes the session in
   assert.ok(h.sends().length > sends);
 });
 
+test('a wake target left by a timed-out desktop open is adopted once ready, and the queue drains into it', async t => {
+  const { h, topicId } = await dormantTopic(t, { mirrorMode: true });
+  const live = h.create();
+  const pane = await h.bridge.backend.get(`hc:${live.address}`);
+  await h.store.update('oc_test', topicId, { wakePending: true,
+    wakeTarget: { paneId: pane.pane_id, identity: h.bridge.backend.identity(pane) },
+    wakeAttempt: { phase: 'started', at: 1 },
+    queuedInputs: [{ id: 'q-1', type: 'input', text: 'queued while waking' }] });
+  const sends = h.sends().length;
+  await h.bridge.wake.tick(h.binding(topicId));
+  await eventually(() => h.sends().length > sends, 'queued input reaches the adopted terminal');
+  const after = h.binding(topicId);
+  assert.equal(after.paneId, pane.pane_id);
+  assert.equal(after.dormant, false);
+  assert.equal(after.wakePending, false);
+  assert.equal((after.queuedInputs ?? []).length, 0);
+  assert.equal(h.requests.length, 0, 'a live terminal is never bypassed by a headless run');
+});
+
+test('a wake target that is not ready yet is left waiting, not closed', async t => {
+  const { h, topicId } = await dormantTopic(t, { mirrorMode: true });
+  const starting = h.create({ status: { app: 'pi', state: 'working' } });
+  const pane = await h.bridge.backend.get(`hc:${starting.address}`);
+  await h.store.update('oc_test', topicId, { wakePending: true,
+    wakeTarget: { paneId: pane.pane_id, identity: h.bridge.backend.identity(pane) },
+    queuedInputs: [{ id: 'q-2', type: 'input', text: 'wait for me' }] });
+  await h.bridge.wake.tick(h.binding(topicId));
+  const after = h.binding(topicId);
+  assert.equal(after.wakePending, true);
+  assert.equal(after.closed ?? false, false);
+  assert.equal((after.queuedInputs ?? []).length, 1);
+  assert.equal(h.requests.length, 0);
+});
+
 test('without a headless runner a dormant topic still wakes by launching a terminal', async t => {
   const { h, topicId, runsBefore } = await dormantTopic(t, { headless: null });
   assert.equal(h.bridge.headless, null);

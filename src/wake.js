@@ -165,7 +165,15 @@ export class Wake {
       if (await this.headlessEligible(current)) { await this.headless(current); return; }
       // A live wake target in mirror mode belongs to a desktop open in progress:
       // its rebind drains the queue, so nothing here may close the topic.
-      if (this.bridge.mirror && (this.desktop.has(binding.topicId) || (current?.wakePending && current.wakeTarget))) return;
+      if (this.bridge.mirror && this.desktop.has(binding.topicId)) return;
+      if (this.bridge.mirror && current?.wakePending && current.wakeTarget) {
+        // The desktop open is over (e.g. it timed out while the CLI was still
+        // starting) but its terminal lives on. Once that terminal is ready the
+        // tick finishes the handoff itself; otherwise the queue would wait forever.
+        const terminal = await this.target(current);
+        if (terminal && this.ready(current, terminal)) await this.rebind(current, terminal);
+        return;
+      }
     }
     const desktopRun = Boolean(this.bridge.headless && desktop === true);
     // Mirror mode: ft never launches or resumes a session. Any caller that
