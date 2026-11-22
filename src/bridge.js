@@ -1582,6 +1582,34 @@ export class Bridge {
       return pending.card.header.title.content;
     }, `card:${binding.topicId}`);
   }
+  // Codex's TUI on Windows can take the Enter that follows a paste as part of
+  // the paste burst and leave the message in the composer. When the composer
+  // (the last `›` line, followed only by footer lines) still holds this text a
+  // moment after the send, press Enter again — at most twice. Never throws.
+  async confirmSubmit(binding, text) {
+    const wait = this.config?.submitCheckMs ?? 1500;
+    const prefix = normalizeInput(text).slice(0, 24);
+    const footers = CLI_TABLE.find(row => row.cli === 'codex')?.footerPatterns ?? [];
+    // Returns whether an extra Enter was pressed.
+    let retried = false;
+    if (!prefix) return retried;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+      let screen;
+      try { ({ read: screen } = await this.backend.read(binding.paneId, { source: 'visible' })); } catch { return retried; }
+      const lines = clean(screen?.text ?? '').split('\n');
+      let index = -1;
+      for (let i = lines.length - 1; i >= 0; i--) if (/^\s*›/.test(lines[i])) { index = i; break; }
+      if (index < 0) return retried;
+      const tail = lines.slice(index + 1).filter(line => line.trim());
+      if (!tail.every(line => footers.some(pattern => pattern.test(line)))) return retried;
+      if (!normalizeInput(lines[index].replace(/^\s*›\s*/, '')).startsWith(prefix)) return retried;
+      try { await this.backend.sendKeys(binding.paneId, ['enter']); } catch { return retried; }
+      retried = true;
+      this.onError('codex_submit_retry');
+    }
+    return retried;
+  }
   async input(binding, text, staged = false, firstInput = false, claim = null, onBlocked = null) {
     this.reap.input(binding.topicId);
     await this.verify(binding);
@@ -1628,6 +1656,7 @@ export class Bridge {
     try {
       await this.backend.sendText(binding.paneId, text, { submit: true, beforeSubmit: () => this.verify(binding) });
       this.tracePhase(inputId, 'input_written');
+      if ((agent?.agent ?? binding.cli) === 'codex') await this.confirmSubmit(binding, text);
       await this.updateGeneration(binding, { needs_check: false });
       if (this.streamTurns.available() && state.transcriptSource && ['claude', 'codex', 'pi'].includes(agent?.agent ?? binding.cli) && !state.menu?.kind) {
         try {
