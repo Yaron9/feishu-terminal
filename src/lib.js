@@ -15,11 +15,14 @@ export { createBackends } from './backends/index.js';
  * @param {{config: Object, transport: import('./transport.js').Transport,
  * registry: import('./registry.js').GroupRegistry, backends: Object,
  * storeFile: string, auditFile: string, log?: Function, clock?: Function,
- * onTerminal?: (info: {chatId: string, topicId: string, member: string|null, terminal: string, title: string}) => void|Promise<void>}} options
+ * onTerminal?: (info: {chatId: string, topicId: string, member: string|null, terminal: string, title: string}) => void|Promise<void>,
+ * headless?: {run: (req: Object) => Promise<{sessionId?: string}>}}} options
+ * headless answers topics with no live terminal: req = {chatId, topicId, cli, cwd, sessionId|null, member|null,
+ * instructionsFile|null, model|null, text, openId|null}; run() resolves once the reply turn is finished.
  * @returns {{start: Function, handle: (rawEvent: Object) => Promise<boolean>, stop: Function, accept: Function,
  * topics: () => Promise<Object[]>, open: (topicId: string) => Promise<{paneId: string}>}}
  */
-export function createBridge({ config, transport, registry, backends, storeFile, auditFile, log = () => {}, clock = Date.now, usageReader, statusReader, onTerminal, timing }) {
+export function createBridge({ config, transport, registry, backends, storeFile, auditFile, log = () => {}, clock = Date.now, usageReader, statusReader, onTerminal, timing, headless }) {
   if (!storeFile || !auditFile || !backends || !registry) throw new TypeError('storeFile, auditFile, backends and registry are required');
   // The guard is the last line before Feishu: a deleted topic is never written
   // to again, and the evidence of a deletion also closes the binding.
@@ -52,7 +55,7 @@ export function createBridge({ config, transport, registry, backends, storeFile,
       return starting ??= (async () => {
         const store = await new Store(storeFile, { now: clock }).load();
         core = new Bridge({ config: { ...config, auditFile }, registry, backend: backends,
-          feishu: edge, store, now: clock, onError: log, usageReader, statusReader, onTerminal, timing });
+          feishu: edge, store, now: clock, onError: log, usageReader, statusReader, onTerminal, timing, headless });
         await core.start(options);
       })();
     },

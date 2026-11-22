@@ -11,7 +11,7 @@ const ended = error => ['pane_not_found', 'terminal_finished', 'not_found'].incl
 // Queue entries and launch intent survive restarts. An ambiguous write is never replayed.
 export class Wake {
   constructor(bridge, { sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), timeoutMs = 90000 } = {}) {
-    Object.assign(this, { bridge, sleep, timeoutMs }); this.sessions = new Map();
+    Object.assign(this, { bridge, sleep, timeoutMs }); this.sessions = new Map(); this.desktop = new Set();
   }
   async observe(binding, terminal) {
     const b = this.bridge, state = b.state(binding);
@@ -123,10 +123,54 @@ export class Wake {
     }
     await this.ensure(binding);
   }
-  async ensure(binding, { wait = true, card = true } = {}) {
+  // Headless mode: a topic with no live terminal (dormant, or a wake whose
+  // target is not running) is answered by the host runner, not by a launch.
+  async headlessEligible(binding) {
+    const b = this.bridge;
+    if (!binding || binding.frozen || binding.topicWithdrawn || this.desktop.has(binding.topicId)) return false;
+    if (b.inScope?.(binding.paneId) === false) return false;
+    if (binding.wakePending) {
+      if (!binding.wakeTarget) return true;
+      return !await this.target(binding);
+    }
+    return Boolean(binding.dormant);
+  }
+  // Queue entries are removed before any run (at-most-once), then answered in order.
+  async headless(binding) {
+    const b = this.bridge;
+    const claimed = await b.store.transaction(data => {
+      const current = data.bindings.find(item => item.chatId === binding.chatId && item.topicId === binding.topicId);
+      if (!b.sameGeneration(binding, current)) return null;
+      const items = current.queuedInputs ?? [];
+      Object.assign(current, { queuedInputs: [], dormant: true, wakePending: false, wakeTarget: null, wakeAttempt: null,
+        wakeCardId: null, needs_check: false, queueNotice: null });
+      return structuredClone(items);
+    });
+    if (!claimed) return;
+    for (const item of claimed) {
+      const current = b.store.binding(binding.chatId, binding.topicId);
+      if (!current) return;
+      if (item.type === 'input') await b.headlessTurn(current, item.text, { openId: item.openId ?? null });
+      else if (['raw', 'keys'].includes(item.type)) {
+        try { await b.feishu.reply(current.topicId, '终端未打开，按键无法发送；请在电脑上打开该话题。'); } catch { /* ignore */ }
+      }
+    }
+  }
+  async ensure(binding, { wait = true, card = true, desktop = false } = {}) {
+    if (this.bridge.headless && desktop !== true && binding?.topicId) {
+      const current = this.bridge.store.binding(binding.chatId, binding.topicId);
+      // Closed and withdrawn topics are answered by receive() directly; a
+      // periodic tick must never replay or notify anything for them.
+      if (!current || current.closed || current.topicWithdrawn) return;
+      if (await this.headlessEligible(current)) { await this.headless(current); return; }
+      // A live wake target in mirror mode belongs to a desktop open in progress:
+      // its rebind drains the queue, so nothing here may close the topic.
+      if (this.bridge.mirror && (this.desktop.has(binding.topicId) || (current?.wakePending && current.wakeTarget))) return;
+    }
+    const desktopRun = Boolean(this.bridge.headless && desktop === true);
     // Mirror mode: ft never launches or resumes a session. Any caller that
     // expected a wake gets the closed notice instead.
-    if (this.bridge.mirror) {
+    if (this.bridge.mirror && !desktopRun) {
       if (binding?.topicId) await this.bridge.markClosed(binding.topicId, 'no_wake');
       if (binding?.topicId) await this.bridge.closedNotice(binding.topicId);
       return;
@@ -160,8 +204,12 @@ export class Wake {
     const previous = this.sessions.get(key) ?? Promise.resolve();
     const task = previous.catch(() => {}).then(() => this.run(binding, row, wait, card));
     this.sessions.set(key, task);
+    if (desktopRun) this.desktop.add(binding.topicId);
     try { await task; }
-    finally { if (this.sessions.get(key) === task) this.sessions.delete(key); }
+    finally {
+      if (this.sessions.get(key) === task) this.sessions.delete(key);
+      if (desktopRun) this.desktop.delete(binding.topicId);
+    }
   }
   async target(binding) {
     const b = this.bridge, target = binding.wakeTarget;
@@ -347,6 +395,8 @@ export class Wake {
         unknownSessionNotified: false, allowDesktop: true, nonce: randomUUID(), menuNonce: randomUUID(),
         pendingCard: null, pendingMenuCard: null, cardMenu: null, menuConfirm: null, menuPage: 0,
         menuCardId: null, cardSignature: null, menuSignature: null, sessionHandoff: null, outputBatch: null });
+      // Headless hosts reopen closed topics from the desktop: the topic is live again.
+      if (b.headless && current.closed && !current.topicWithdrawn) Object.assign(current, { closed: false, closedReason: null, closedAt: null });
       if (current.tree) data.treeSeen = [...new Set([...(data.treeSeen ?? []), current.identity.terminalId])];
       for (const child of data.bindings) if (child.chatId === current.chatId && child.tree?.parentTopicId === current.topicId)
         child.tree.parentTerminalId = current.identity.terminalId;

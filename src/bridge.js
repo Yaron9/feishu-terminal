@@ -57,7 +57,7 @@ const selectedMenuSignature = menu => JSON.stringify([menu.kind, menu.title, men
   menu.items.map(item => item.label.replace(/^\d+\s*(?:s|m|h|d|seconds?|minutes?|hours?|days?)\s+ago\b/i, '<age>'))]);
 
 export class Bridge {
-  constructor({ backend, herdr, feishu, store, config, now = Date.now, audit, onError = () => {}, onTerminal, adapters, sessionFollow, registry, wakeOptions, reapOptions, usageReader, statusReader, readUsage, timing }) {
+  constructor({ backend, herdr, feishu, store, config, now = Date.now, audit, onError = () => {}, onTerminal, adapters, sessionFollow, registry, wakeOptions, reapOptions, usageReader, statusReader, readUsage, timing, headless }) {
     Object.assign(this, { herdr, feishu, store, config, now, onError, onTerminal });
     this.readUsage = usageReader ?? readUsage ?? createUsageReader();
     this.readStatus = statusReader ?? createStatusReader(this.readUsage);
@@ -96,6 +96,67 @@ export class Bridge {
     // a topic whose root the user deleted.
     this.mirror = config.mirrorMode !== false;
     this.droppedSends = 0; this.closedNotices = new Map();
+    // Host-provided headless runner: answers a topic that has no live terminal.
+    // Absent, every path below behaves exactly as before.
+    this.headless = typeof headless?.run === 'function' ? headless : null;
+    this.headlessRuns = new Map(); // topicId -> in-flight run promise
+  }
+  // One headless reply turn for a topic without a live terminal. The host posts
+  // the agent's reply itself; ft only refuses, reports failure, or records the
+  // session the run produced. Never throws and is never silent.
+  async headlessTurn(binding, text, event = null) {
+    const fresh = this.store.binding(binding.chatId, binding.topicId);
+    if (!fresh) return false;
+    binding = fresh;
+    const topicId = binding.topicId;
+    const say = async message => { try { await this.feishu.reply(topicId, message); } catch { /* topic may be gone */ } };
+    const audit = async (action, extra = {}) => {
+      try { await this.audit({ ...auditRecord({ openId: event?.openId ?? undefined, topicId, paneId: binding.paneId, action, text: String(text ?? '') }), ...extra }); }
+      catch { /* auditing must not break delivery */ }
+    };
+    if (binding.sessionId) {
+      let live = [];
+      try { live = await this.sessionFollow.candidates(binding.sessionId); } catch { live = []; }
+      if (live.length > 0) {
+        await say('该会话正在电脑上的另一个终端运行；请在电脑上继续，或关闭它后再从飞书发送。'); return false;
+      }
+    } else if (!binding.freshLaunch) {
+      await say('该话题没有可靠的会话编号，无法在后台续写；请在电脑上打开该会话。'); return false;
+    }
+    const group = this.registry.get(binding.chatId), member = this.bindingMember(binding);
+    const cli = binding.cli ?? this.store.data.groupEngines?.[modelKey(binding.chatId, binding)] ??
+      (member?.cli ?? null) ?? this.store.data.groupEngines?.[binding.chatId] ?? group?.cli ?? null;
+    const req = { chatId: binding.chatId, topicId, cli: cli ?? null,
+      cwd: binding.cwd ?? member?.cwd ?? group?.cwd ?? this.config.defaultCwd ?? null,
+      sessionId: binding.sessionId ?? null, member: binding.member ?? null,
+      instructionsFile: binding.instructionsFile ?? (member ? member.instructionsFile : group?.instructionsFile) ?? null,
+      model: (cli ? this.modelFor({ ...binding, cli })?.model : null) ?? null,
+      text: String(text ?? ''), openId: event?.openId ?? null };
+    const previous = this.headlessRuns.get(topicId);
+    const run = Promise.resolve(previous).catch(() => {}).then(() => this.headless.run(req));
+    this.headlessRuns.set(topicId, run);
+    let result;
+    try { result = await run; }
+    catch (error) {
+      const code = /^[a-z_0-9]+$/i.test(String(error?.code)) ? String(error.code) : 'headless_failed';
+      await audit('headless_failed', { code });
+      await say(`后台回复失败（${code}），这条消息没有被处理，请稍后重试。`);
+      return false;
+    } finally {
+      if (this.headlessRuns.get(topicId) === run) this.headlessRuns.delete(topicId);
+    }
+    const current = this.store.binding(binding.chatId, topicId);
+    if (current && this.sameGeneration(binding, current)) {
+      const patch = {}, sessionId = result?.sessionId;
+      if (typeof sessionId === 'string' && /^[a-zA-Z0-9_-]+$/.test(sessionId) && sessionId !== current.sessionId)
+        Object.assign(patch, { sessionId, sessionSource: 'headless', freshLaunch: false });
+      if (!current.cli && cli) patch.cli = cli;
+      // A closed (not withdrawn) topic that was answered is an ordinary dormant topic again.
+      if (current.closed && !current.topicWithdrawn) Object.assign(patch, { closed: false, closedReason: null, closedAt: null });
+      if (Object.keys(patch).length) await this.updateGeneration(current, patch);
+    }
+    await audit('headless_turn');
+    return true;
   }
   // Only a deleted root blocks every write. A merely closed topic (session
   // ended) still accepts the one answer to a user's message.
@@ -323,11 +384,14 @@ export class Bridge {
     const fail = code => Object.assign(new Error(code), { code });
     const id = String(topicId ?? '').trim();
     if (!id) throw fail('topic_required');
+    // Single writer: a headless turn for this topic finishes before a terminal resumes it.
+    if (this.headless) await this.headlessRuns.get(id)?.catch(() => {});
     const binding = this.store.list().find(item => item.topicId === id && this.registry.get(item.chatId));
     if (!binding || !this.inScope(binding.paneId)) throw fail('topic_not_found');
     if (binding.frozen) throw fail('topic_frozen');
+    if (this.headless && binding.topicWithdrawn) throw fail('topic_withdrawn');
     if (!binding.dormant) return { paneId: binding.paneId };
-    await this.wake.ensure(binding, { wait: true, card: false });
+    await this.wake.ensure(binding, { wait: true, card: false, desktop: true });
     const current = this.store.binding(binding.chatId, binding.topicId);
     if (!current || current.dormant || current.wakePending) throw fail('wake_failed');
     return { paneId: current.paneId };
@@ -589,6 +653,9 @@ export class Bridge {
       if (binding?.topicWithdrawn || binding?.closed) {
         const action = isSystemCommand(event) ? { type: 'system' } : route(event.text, true);
         await this.log(event, binding, action.type ?? 'input', event.text ?? '');
+        if (this.headless && !binding.topicWithdrawn && event.kind === 'message' && !systemCommand && action.type === 'input') {
+          await this.headlessTurn(binding, action.text, event); return;
+        }
         if (!binding.topicWithdrawn) await this.closedNotice(event.topicId);
         return;
       }
@@ -665,7 +732,7 @@ export class Bridge {
           await this.feishu.reply(binding.topicId, '消息等待确认；请先检查终端，再选择 /t retry 或 /t skip。'); return;
         }
         if (binding.dormant || binding.wakePending || (binding.queuedInputs?.length && !['screen', 'ok'].includes(action.type) && !clearLine)) {
-          await this.wake.route(binding, action); return;
+          await this.wake.route(binding, this.headless ? { ...action, openId: event.openId ?? null } : action); return;
         }
       }
       if (action.type === 'screen') {
@@ -838,7 +905,8 @@ export class Bridge {
       instructionsFile: (member ? member.instructionsFile : group?.instructionsFile) ?? null,
       // A bare nickname opens the topic with nothing queued: the CLI starts
       // and waits for the user's next line in its own topic.
-      queuedInputs: queue ? [{ id: randomUUID(), type: 'input', text: action.text }] : [],
+      queuedInputs: queue ? [{ id: randomUUID(), type: 'input', text: action.text,
+        ...(this.headless ? { openId: event.openId ?? null } : {}) }] : [],
       topicRoot: { type: 'user', text: action.text || (name ?? ''), createdAt: this.now() }, welcomePending: true });
     const created = this.store.binding(event.chatId, topicId);
     // A member topic opens with its identity card (`🤖 甲 · Codex`): the
@@ -1924,7 +1992,7 @@ export class Bridge {
     }
     for (const snapshot of this.store.list().filter(b => this.registry.get(b.chatId))) {
       // Mirror mode never wakes a session.
-      if (!this.mirror) await this.enqueue(() => this.wake.tick(this.store.binding(snapshot.chatId, snapshot.topicId)), snapshot.topicId)
+      if (!this.mirror || this.headless) await this.enqueue(() => this.wake.tick(this.store.binding(snapshot.chatId, snapshot.topicId)), snapshot.topicId)
         .catch(() => this.onError('wake_retry_failed'));
       // Input, output and card work all drain before the atomic retarget.
       await this.enqueue(() => this.enqueue(() => this.enqueue(async () => {

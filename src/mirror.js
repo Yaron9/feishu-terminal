@@ -65,6 +65,7 @@ export class Mirror {
       for (const [paneId, pane] of live) if (this.claudePane(pane)) this.titleSeen.set(paneId, this.title(pane));
       for (const binding of b.store.data.bindings ?? []) {
         if (binding.closed || binding.cli !== 'claude') continue;
+        if (b.headless && binding.dormant) continue; // answered headless; not a session that ended
         const pane = live.get(binding.paneId);
         if (pane && this.claudePane(pane)) continue;
         this.misses.delete(binding.paneId);
@@ -80,6 +81,7 @@ export class Mirror {
     }
     for (const binding of b.store.data.bindings ?? []) {
       if (binding.closed || binding.cli !== 'claude') continue;
+      if (b.headless && binding.dormant) continue; // answered headless; not a session that ended
       const pane = live.get(binding.paneId);
       if (pane && this.excluded(pane)) continue;
       // The pane ended (finished or gone): close at once.
@@ -107,6 +109,9 @@ export class Mirror {
       !item.topicWithdrawn && this.claudePane(live.get(item.paneId) ?? {})) : false;
     if (running) return null;
     if ((b.store.data.bindings ?? []).some(item => item.paneId === pane.pane_id)) return null;
+    // A desktop open resuming a topic's session is that topic's pane, not a new one.
+    if (b.headless && (b.store.data.bindings ?? []).some(item => !item.topicWithdrawn && (item.wakeTarget?.paneId === pane.pane_id ||
+      (sessionId && item.sessionId === sessionId && (item.wakePending || b.wake?.desktop?.has(item.topicId)))))) return null;
     const title = this.title(pane);
     const topicId = await b.feishu.send(chatId, this.card(title, pane));
     await b.store.bind({ chatId, topicId, paneId: pane.pane_id, identity: b.backend.identity(pane), cli: 'claude',
