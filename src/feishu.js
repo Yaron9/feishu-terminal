@@ -104,6 +104,11 @@ export class Feishu {
   patch(messageId, card) {
     return this.api(() => this.client.im.message.patch({ path: { message_id: messageId }, data: { content: JSON.stringify(card) } }));
   }
+  react(messageId, emojiType) {
+    return this.api(() => this.client.im.messageReaction.create({
+      path: { message_id: messageId }, data: { reaction_type: { emoji_type: emojiType } },
+    }));
+  }
   async streamCreate(card) {
     const data = await this.api(() => this.client.request({ method: 'POST', url: '/open-apis/cardkit/v1/cards',
       data: { type: 'card_json', data: JSON.stringify(card) } }));

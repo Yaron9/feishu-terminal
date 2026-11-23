@@ -108,8 +108,8 @@ export async function eventually(check, label = 'condition') {
 }
 
 export function mockFeishu(now) {
-  const calls = []; let sequence = 0;
-  return { calls,
+  const calls = [], reactions = []; let sequence = 0;
+  return { calls, reactions,
     async start(onEvent) { this.deliver = onEvent; }, close() {},
     async send(chatId, text, uuid) { const id = `bot-${++sequence}`; calls.push({ type: 'send', id, chatId, text, uuid, time: now() }); return id; },
     async reply(topicId, content, msgType = 'text', uuid) { const id = `bot-${++sequence}`; calls.push({ type: 'reply', id, topicId, content, msgType, uuid, time: now() }); return id; },
@@ -121,6 +121,7 @@ export function mockFeishu(now) {
       }
       calls.push({ type: 'patch', id, card, time: now() });
     },
+    async react(messageId, emojiType) { reactions.push({ messageId, emojiType, time: now() }); },
   };
 }
 

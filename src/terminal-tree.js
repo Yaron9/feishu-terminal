@@ -237,7 +237,12 @@ export class TerminalTree {
   }
   async tick() {
     const b = this.bridge, hc = b.backend.backends?.get('hc');
-    if (!hc || !b.store.list().some(item => item.paneId.startsWith('hc:') && b.registry.get(item.chatId))) return;
+    if (!hc) return;
+    const allBindings = b.store.list();
+    const hcBindings = allBindings.filter(item => item.paneId.startsWith('hc:'));
+    if (!hcBindings.length) return;
+    const groupOf = typeof b.groupLookup === 'function' ? b.groupLookup() : chatId => b.registry.get(chatId);
+    if (!hcBindings.some(item => groupOf(item.chatId))) return;
     if (b.now() - (this.lastScan ?? -Infinity) < 1000) return;
     this.lastScan = b.now();
     let panes;
@@ -245,8 +250,8 @@ export class TerminalTree {
     catch (error) { b.backend.reportError(hc, error); return; }
     // Capture current session names/IDs before computing tree-card candidates;
     // ordinary output refresh happens later in the bridge tick.
-    for (const binding of b.store.list().filter(item => b.registry.get(item.chatId) && !item.frozen && !item.dormant &&
-      (item.tree || panes.some(pane => this.parentId(pane) === item.paneId)))) {
+    for (const binding of b.store.list().filter(item => !item.frozen && !item.dormant &&
+      (item.tree || panes.some(pane => this.parentId(pane) === item.paneId)) && groupOf(item.chatId))) {
       const pane = panes.find(item => b.identitiesMatch(binding, item));
       if (pane) await b.observeBinding(binding, pane);
     }
@@ -255,7 +260,7 @@ export class TerminalTree {
       progress = false;
       for (const pane of panes) {
         const parent = b.store.forPane(this.parentId(pane));
-        if (!parent || !b.registry.get(parent.chatId) || parent.frozen || parent.dormant) continue;
+        if (!parent || parent.frozen || parent.dormant || !groupOf(parent.chatId)) continue;
         const existing = b.store.forPane(pane.pane_id);
         if (existing) {
           if (!existing.tree && existing.chatId === parent.chatId && b.identitiesMatch(existing, pane) && existing.paneId !== parent.paneId)
@@ -267,7 +272,7 @@ export class TerminalTree {
         catch (error) { b.reportFailure('child_topic_failed', error); }
       }
     } while (progress);
-    const linked = b.store.list().filter(item => item.tree && b.registry.get(item.chatId));
+    const linked = b.store.list().filter(item => item.tree && groupOf(item.chatId));
     for (const child of linked) {
       try {
         const terminal = hc.inspect ? await hc.inspect(child.paneId) : await hc.get(child.paneId);
@@ -284,7 +289,7 @@ export class TerminalTree {
       const parent = this.parent(current); if (parent) await this.ensureLink(parent);
       await this.closing(current);
     }
-    for (const parent of b.store.list().filter(item => b.registry.get(item.chatId)))
+    for (const parent of b.store.list().filter(item => groupOf(item.chatId)))
       await b.enqueue(() => this.publish(parent), `tree-card:${parent.topicId}`);
   }
 }

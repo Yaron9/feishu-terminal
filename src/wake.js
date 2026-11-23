@@ -426,7 +426,10 @@ export class Wake {
   // automatically: the terminal may have received the input before the crash.
   async recoverClaims() {
     const b = this.bridge;
-    for (const binding of b.store.list()) if (binding.queuedClaim && b.registry.get(binding.chatId)) await this.recoverClaim(binding);
+    const claimed = b.store.list().filter(binding => binding.queuedClaim);
+    if (!claimed.length) return;
+    const groupOf = typeof b.groupLookup === 'function' ? b.groupLookup() : chatId => b.registry.get(chatId);
+    for (const binding of claimed) if (groupOf(binding.chatId)) await this.recoverClaim(binding);
   }
   async recoverClaim(binding) {
     const b = this.bridge, item = binding.queuedClaim;

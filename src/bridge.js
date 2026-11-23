@@ -53,6 +53,7 @@ const menuScreenHash = (menu, text) => menu.kind === 'list' && !menu.items.lengt
 // Every callback key a menu card may carry, including Claude's own
 // "Type something"/"Chat about this" controls.
 const MENU_KEY = /^menu:(?:select:\d+|confirm:\d+|other:\d+|discuss:\d+|more|back)$/;
+const RECEIPT_EMOJI = 'OnIt';
 const selectedMenuSignature = menu => JSON.stringify([menu.kind, menu.title, menu.context ?? '',
   menu.items.map(item => item.label.replace(/^\d+\s*(?:s|m|h|d|seconds?|minutes?|hours?|days?)\s+ago\b/i, '<age>'))]);
 
@@ -100,6 +101,20 @@ export class Bridge {
     // Absent, every path below behaves exactly as before.
     this.headless = typeof headless?.run === 'function' ? headless : null;
     this.headlessRuns = new Map(); // topicId -> in-flight run promise
+    this.reactErrorLogged = false;
+  }
+  // Snapshot group membership once per scan/resubscribe pass so hosts whose
+  // registry reads config from disk do not stall the event loop O(bindings) times.
+  groupLookup() {
+    if (typeof this.registry?.list === 'function') {
+      const groups = new Map(this.registry.list().map(group => [group.chatId, group]));
+      return chatId => groups.get(chatId) ?? null;
+    }
+    const cache = new Map();
+    return chatId => {
+      if (!cache.has(chatId)) cache.set(chatId, this.registry.get(chatId) ?? null);
+      return cache.get(chatId);
+    };
   }
   // One headless reply turn for a topic without a live terminal. The host posts
   // the agent's reply itself; ft only refuses, reports failure, or records the
@@ -114,7 +129,7 @@ export class Bridge {
       try { await this.audit({ ...auditRecord({ openId: event?.openId ?? undefined, topicId, paneId: binding.paneId, action, text: String(text ?? '') }), ...extra }); }
       catch { /* auditing must not break delivery */ }
     };
-    const group = this.registry.get(binding.chatId), member = this.bindingMember(binding);
+    const group = this.registry.get(binding.chatId), member = this.bindingMember(binding, group);
     const cli = binding.cli ?? this.store.data.groupEngines?.[modelKey(binding.chatId, binding)] ??
       (member?.cli ?? null) ?? this.store.data.groupEngines?.[binding.chatId] ?? group?.cli ?? null;
     // A topic that never had an engine (e.g. an old shell topic) in a headless-only
@@ -133,7 +148,7 @@ export class Bridge {
       cwd: binding.cwd ?? member?.cwd ?? group?.cwd ?? this.config.defaultCwd ?? null,
       sessionId: binding.sessionId ?? null, member: binding.member ?? null,
       instructionsFile: binding.instructionsFile ?? (member ? member.instructionsFile : group?.instructionsFile) ?? null,
-      model: (cli ? this.modelFor({ ...binding, cli })?.model : null) ?? null,
+      model: (cli ? this.modelFor({ ...binding, cli }, group)?.model : null) ?? null,
       text: String(text ?? ''), openId: event?.openId ?? null };
     const previous = this.headlessRuns.get(topicId);
     const run = Promise.resolve(previous).catch(() => {}).then(() => this.headless.run(req));
@@ -204,10 +219,10 @@ export class Bridge {
     return true;
   }
   // Timings use random local trace IDs only; no topic, message or text is logged.
-  traceEvent(event, receivedAt) {
+  traceEvent(event, receivedAt, resolvedGroup = undefined) {
     if (!this.timing || event.kind !== 'message' || event.senderType !== 'user' || !event.topicId || typeof event.text !== 'string' ||
         route(event.text, true).type !== 'input') return;
-    const group = this.registry.get(event.chatId);
+    const group = resolvedGroup === undefined ? this.registry.get(event.chatId) : resolvedGroup;
     if (!group || !isSystemOperator(event, group, this.registry, this.config)) return;
     const pending = this.timingQueues.get(event.topicId) ?? [];
     const trace = { id: randomUUID(), receivedAt };
@@ -332,8 +347,10 @@ export class Bridge {
       for (const pane of await this.backend.backends.get('hc')?.list() ?? []) panes.set(pane.pane_id, pane);
     } catch { /* a missing title must never fail the listing */ }
     const items = [];
-    for (const binding of this.store.list()) {
-      const group = this.registry.get(binding.chatId);
+    const bindings = this.store.list();
+    const groupOf = bindings.length ? this.groupLookup() : () => null;
+    for (const binding of bindings) {
+      const group = groupOf(binding.chatId);
       if (!group || !this.inScope(binding.paneId)) continue;
       const pane = panes.get(binding.paneId) ?? {};
       const title = listTitle(binding, topicTitle(pane, binding.sessionTitle));
@@ -536,12 +553,15 @@ export class Bridge {
     await this.wake.recoverClaims();
     await this.scanSessions();
     await this.tree.tick();
-    for (const b of this.store.list()) {
+    const initialBindings = this.store.list();
+    const groupOf = initialBindings.length ? this.groupLookup() : () => null;
+    for (const b of initialBindings) {
       this.state(b);
-      if (this.registry.get(b.chatId)) await this.verify(b).catch(() => {});
-      if (this.registry.get(b.chatId) && this.state(b).verified)
+      if (!groupOf(b.chatId)) continue;
+      await this.verify(b).catch(() => {});
+      if (this.state(b).verified)
         await this.initializeTranscript(b).catch(() => this.onError('transcript_unavailable'));
-      if (this.registry.get(b.chatId) && !this.store.binding(b.chatId, b.topicId).frozen && (b.pendingCard || b.retiredCardId))
+      if (!this.store.binding(b.chatId, b.topicId).frozen && (b.pendingCard || b.retiredCardId))
         await this.refreshCard(b).catch(error => this.reportFailure('card_refresh_failed', error));
     }
     this.starting = false;
@@ -558,7 +578,9 @@ export class Bridge {
   resubscribe() {
     if (this.starting) return;
     this.unsubscribe?.();
-    const panes = this.store.list().filter(b => this.registry.get(b.chatId) && !b.frozen && this.state(b).verified).map(b => b.paneId);
+    const verified = this.store.list().filter(b => !b.frozen && this.state(b).verified);
+    const groupOf = verified.length ? this.groupLookup() : null;
+    const panes = verified.filter(b => groupOf(b.chatId)).map(b => b.paneId);
     if (panes.length) this.unsubscribe = this.backend.subscribe(panes, event => {
       const data = event.data ?? {};
       const binding = this.store.forPane(data.pane_id ?? data.pane?.pane_id);
@@ -616,12 +638,43 @@ export class Bridge {
       if (count) this.pendingInputs.set(id, count); else this.pendingInputs.delete(id);
     };
   }
+  shouldAckReceipt(event, group) {
+    if (this.stopped || event?.kind !== 'message' || event.senderType !== 'user') return false;
+    if (typeof event.messageId !== 'string' || !event.messageId || typeof event.text !== 'string') return false;
+    if (!group || !isSystemOperator(event, group, this.registry, this.config)) return false;
+    if (isSystemCommand(event)) return false;
+    if (this.store.data.topicPointers?.some(p => p.chatId === event.chatId && p.oldTopicId === event.topicId)) return false;
+    const binding = this.store.binding(event.chatId, event.topicId);
+    if (binding) {
+      if (binding.topicWithdrawn) return false;
+      const action = route(event.text, true);
+      if (action.type !== 'input') return false;
+      if (binding.closed && !this.headless) return false;
+      return true;
+    }
+    if (event.isReply) return false;
+    return route(event.text, false).type === 'create';
+  }
+  ackReceipt(event, group = event?.chatId ? this.registry.get(event.chatId) : null) {
+    if (typeof this.feishu?.react !== 'function' || !this.shouldAckReceipt(event, group)) return;
+    const onError = error => {
+      if (this.reactErrorLogged) return;
+      this.reactErrorLogged = true;
+      try { this.reportFailure('receipt_react_failed', error); } catch { /* logging must not affect delivery */ }
+    };
+    try { Promise.resolve(this.feishu.react(event.messageId, RECEIPT_EMOJI)).catch(onError); }
+    catch (error) { onError(error); }
+  }
   async accept(event) {
     const receivedAt = this.now(), release = this.trackInput(event);
     try {
       if (await this.claimEvent(event)) {
-        this.traceEvent(event, receivedAt);
-        this.enqueue(() => this.receive(event), event.key?.startsWith('picker:') ? 'picker' : event.topicId)
+        const group = event.chatId ? this.registry.get(event.chatId) : null;
+        this.traceEvent(event, receivedAt, group);
+        this.ackReceipt(event, group);
+        const key = event.key?.startsWith('picker:') ? 'picker' : event.topicId;
+        const initialGroup = this.queues.has(key) ? undefined : group;
+        this.enqueue(() => this.receive(event, initialGroup), key)
           .finally(release).catch(() => {});
         return;
       }
@@ -631,7 +684,14 @@ export class Bridge {
   async handle(event) {
     const receivedAt = this.now(), release = this.trackInput(event);
     try {
-      if (await this.claimEvent(event)) { this.traceEvent(event, receivedAt); return await this.enqueue(() => this.receive(event), event.key?.startsWith('picker:') ? 'picker' : event.topicId); }
+      if (await this.claimEvent(event)) {
+        const group = event.chatId ? this.registry.get(event.chatId) : null;
+        this.traceEvent(event, receivedAt, group);
+        this.ackReceipt(event, group);
+        const key = event.key?.startsWith('picker:') ? 'picker' : event.topicId;
+        const initialGroup = this.queues.has(key) ? undefined : group;
+        return await this.enqueue(() => this.receive(event, initialGroup), key);
+      }
     } finally { release(); }
   }
   async refuse(event) {
@@ -640,10 +700,10 @@ export class Bridge {
       else await this.feishu.send(event.chatId, '你还没有控制权限，请联系配置此机器人的人。');
     }
   }
-  async receive(event) {
+  async receive(event, resolvedGroup = undefined) {
     if (this.stopped) return;
     if (event.kind === 'message' && event.senderType !== 'user') return; // never loop on bot output
-    const group = this.registry.get(event.chatId);
+    const group = resolvedGroup === undefined ? this.registry.get(event.chatId) : resolvedGroup;
     const systemCommand = isSystemCommand(event);
     if (!group && !(systemCommand && event.chatType === 'p2p')) return;
     if (!isSystemOperator(event, group, this.registry, this.config)) {
@@ -705,7 +765,7 @@ export class Bridge {
       if (action.type === 'move') { await this.move(event, action.paneId ?? binding.paneId); return; }
       if (action.type === 'create') {
         if (event.isReply) { await this.feishu.reply(event.topicId, '这个话题还没有连接终端。请发送 /t ls，点 [打开] 进入终端话题。'); return; }
-        await this.createTopic(event, action);
+        await this.createTopic(event, action, group);
         return;
       }
       if (action.type === 'close') {
@@ -774,7 +834,7 @@ export class Bridge {
       await this.feishu.reply(event.topicId, `操作未完成（${code}），系统没有重复发送输入。请发送 /t screen 查看屏幕，或 /t ls 查看终端。`);
     }
   }
-  async createTopic(event, action) {
+  async createTopic(event, action, resolvedGroup = undefined) {
     // Resuming a bound session is a migration request. Start the command in
     // the selected backend without creating a competing topic/binding; the
     // verified process scan will move the original topic once Claude runs.
@@ -829,7 +889,7 @@ export class Bridge {
     // the topic binds dormant and the wake path launches the CLI directly.
     // /engine's stored group default wins over the static registry cli.
     // Explicit CLI starts, / commands and the resume migration keep the old path.
-    const group = this.registry.get(event.chatId);
+    const group = resolvedGroup === undefined ? this.registry.get(event.chatId) : resolvedGroup;
     // A NEW root message that starts with a team member's name opens that
     // member's own topic (their cwd, persona and CLI); the rest is the
     // prompt. A name inside a topic is ordinary input, never a switch.
@@ -912,17 +972,29 @@ export class Bridge {
         ...(this.headless ? { openId: event.openId ?? null } : {}) }] : [],
       topicRoot: { type: 'user', text: action.text || (name ?? ''), createdAt: this.now() }, welcomePending: true });
     const created = this.store.binding(event.chatId, topicId);
+    if (this.headless && queue) {
+      this.state(created); this.resubscribe();
+      await this.log(event, created, 'first_input', action.text);
+      // The user's message is already the topic root, so the headless runner
+      // starts immediately without waiting on the member identity card round trip.
+      const memberCard = member ? this.postMemberCard(created, root.card)
+        .catch(error => this.reportFailure('member_card_failed', error)) : null;
+      await this.wake.ensure(created);
+      if (memberCard) await memberCard;
+      return;
+    }
     // A member topic opens with its identity card (`🤖 甲 · Codex`): the
     // user's own message is the topic root, so this is the durable card that
     // names who was called and which CLI runs in the topic.
-    if (member) {
-      const cardId = await this.feishu.reply(topicId, root.card, 'interactive');
-      await this.rememberCard(cardId, root.card, 'member', { chatId: event.chatId, topicId });
-      await this.updateGeneration(created, { memberCardId: cardId });
-    }
+    if (member) await this.postMemberCard(created, root.card);
     this.state(created); this.resubscribe();
     await this.log(event, created, 'first_input', action.text);
     await this.wake.ensure(created);
+  }
+  async postMemberCard(binding, card) {
+    const cardId = await this.feishu.reply(binding.topicId, card, 'interactive');
+    await this.rememberCard(cardId, card, 'member', { chatId: binding.chatId, topicId: binding.topicId });
+    await this.updateGeneration(binding, { memberCardId: cardId });
   }
   // Root card for a topic whose CLI has not launched yet: same shape as
   // topicCard, but the grey label shows the agent starting instead of a pane.
@@ -942,26 +1014,28 @@ export class Bridge {
     const name = String(member?.name ?? member?.key ?? '').trim().slice(0, 40);
     return name && cli ? `🤖 ${name} · ${this.agentName(cli)}` : null;
   }
-  memberOf(chatId, key) {
+  memberOf(chatId, key, group = undefined) {
     if (!key) return null;
-    return (this.registry.get(chatId)?.members ?? []).find(member => member?.key === key) ?? { key };
+    const entry = group === undefined ? this.registry.get(chatId) : group;
+    return (entry?.members ?? []).find(member => member?.key === key) ?? { key };
   }
-  bindingMember(binding) { return binding?.member ? this.memberOf(binding.chatId, binding.member) : null; }
+  bindingMember(binding, group = undefined) { return binding?.member ? this.memberOf(binding.chatId, binding.member, group) : null; }
   async setGroupEngine(chatId, cli, member = null) {
     const key = modelKey(chatId, { member });
     await this.store.transaction(data => { (data.groupEngines ??= {})[key] = cli; });
   }
   // A topic owns its model; group memory is only a seed for a new topic.
   // Older pending topics have freshLaunch and no identity, but no marker yet.
-  modelFor(binding) {
+  modelFor(binding, group = undefined) {
     const key = modelKey(binding?.chatId, binding), cli = binding?.cli;
     if (!key || !cli) return null;
     const own = (binding.modelCli == null || binding.modelCli === cli) ? cleanModel(binding.model) : null;
     if (own) return own;
     const fresh = binding.freshLaunch && !binding.sessionId && (binding.modelFreshTopic === true ||
       (binding.modelFreshTopic === undefined && !binding.identity && !binding.sessionReplay));
-    const group = fresh ? cleanModel(this.store.data.groupModels?.[key]?.[cli]) : null;
-    return group ?? cleanModel(this.registry.get(binding.chatId)?.defaultModels?.[cli]);
+    const remembered = fresh ? cleanModel(this.store.data.groupModels?.[key]?.[cli]) : null;
+    const entry = group === undefined ? this.registry.get(binding.chatId) : group;
+    return remembered ?? cleanModel(entry?.defaultModels?.[cli]);
   }
   async rememberModel(binding, observed) {
     const current = this.store.binding(binding.chatId, binding.topicId);
@@ -1976,24 +2050,29 @@ export class Bridge {
         scan.then(() => { if (this.treeScanPending === scan) this.treeScanPending = null; });
       }
       if (waitForScan) await this.treeScanPending;
-    })().then(() => Promise.all(this.store.list().filter(b => this.registry.get(b.chatId) && !b.frozen && this.state(b).verified).map(binding =>
-      this.enqueue(async () => {
-        if (!this.store.binding(binding.chatId, binding.topicId)) return;
-        const state = this.state(binding);
-        try {
-          const interval = state.streamScreen && this.streamTurns.available() && this.now() - state.streamScreen.startedAt < 120000 &&
-            (['working', 'blocked'].includes(state.status) || !binding.inputTranscriptSeen) ? 250 : 1000;
-          if (state.dirty || this.now() - state.lastRead >= interval) await this.refresh(binding, false, false, true);
-        } catch (error) { this.reportFailure('output_refresh_failed', error); }
-        // Approvals should not wait behind a slow transcript publication.
-        if (state.menu?.kind) {
+    })().then(() => {
+      const live = this.store.list().filter(b => !b.frozen && this.state(b).verified);
+      if (!live.length) return [];
+      const groupOf = this.groupLookup();
+      return Promise.all(live.filter(b => groupOf(b.chatId)).map(binding =>
+        this.enqueue(async () => {
+          if (!this.store.binding(binding.chatId, binding.topicId)) return;
+          const state = this.state(binding);
+          try {
+            const interval = state.streamScreen && this.streamTurns.available() && this.now() - state.streamScreen.startedAt < 120000 &&
+              (['working', 'blocked'].includes(state.status) || !binding.inputTranscriptSeen) ? 250 : 1000;
+            if (state.dirty || this.now() - state.lastRead >= interval) await this.refresh(binding, false, false, true);
+          } catch (error) { this.reportFailure('output_refresh_failed', error); }
+          // Approvals should not wait behind a slow transcript publication.
+          if (state.menu?.kind) {
+            try { await this.refreshCard(binding); } catch (error) { this.reportFailure('card_refresh_failed', error); }
+          }
+          try { await this.streamTurns.prune(binding); } catch (error) { this.reportFailure('stream_prune_failed', error); }
+          try { await this.flush(binding); } catch (error) { this.reportFailure('output_flush_failed', error); }
           try { await this.refreshCard(binding); } catch (error) { this.reportFailure('card_refresh_failed', error); }
-        }
-        try { await this.streamTurns.prune(binding); } catch (error) { this.reportFailure('stream_prune_failed', error); }
-        try { await this.flush(binding); } catch (error) { this.reportFailure('output_flush_failed', error); }
-        try { await this.refreshCard(binding); } catch (error) { this.reportFailure('card_refresh_failed', error); }
-      }, `output:${binding.topicId}`)
-    ))).then(() => this.reap.tick()).finally(() => { this.tickPending = false; });
+        }, `output:${binding.topicId}`)
+      ));
+    }).then(() => this.reap.tick()).finally(() => { this.tickPending = false; });
   }
   async recordCswapSessions(sessions = null) {
     if (!sessions && typeof this.sessionFollow.liveCswapSessions !== 'function') return;
@@ -2018,11 +2097,13 @@ export class Bridge {
       this.lastCswapAccountScan = this.now();
       try { await this.recordCswapSessions(); } catch { this.onError('cswap_session_scan_failed'); }
     }
-    for (const b of this.store.list().filter(b => this.registry.get(b.chatId) && (b.frozen || b.recoveryPending))) {
+    const bindings = this.store.list();
+    const groupOf = bindings.length ? this.groupLookup() : () => null;
+    for (const b of bindings.filter(b => (b.frozen || b.recoveryPending) && groupOf(b.chatId))) {
       await this.enqueue(() => this.enqueue(() => this.healBinding(b), `output:${b.topicId}`), b.topicId)
         .catch(() => this.onError('binding_recovery_failed'));
     }
-    for (const snapshot of this.store.list().filter(b => this.registry.get(b.chatId))) {
+    for (const snapshot of bindings.filter(b => groupOf(b.chatId))) {
       // Mirror mode never wakes a session.
       if (!this.mirror || this.headless) await this.enqueue(() => this.wake.tick(this.store.binding(snapshot.chatId, snapshot.topicId)), snapshot.topicId)
         .catch(() => this.onError('wake_retry_failed'));
@@ -2120,7 +2201,8 @@ export class Bridge {
       }, `card:${snapshot.topicId}`), `output:${snapshot.topicId}`), snapshot.topicId).catch(() => this.onError('session_follow_failed'));
     }
     let recovered = false;
-    for (const b of this.store.list().filter(b => this.registry.get(b.chatId) && !b.frozen && !this.state(b).verified)) {
+    const unverified = this.store.list().filter(b => !b.frozen && !this.state(b).verified);
+    for (const b of unverified.filter(b => groupOf(b.chatId))) {
       await this.verify(b).catch(() => {});
       recovered ||= this.state(b).verified;
     }

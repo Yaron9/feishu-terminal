@@ -8,6 +8,7 @@ import { markCard } from './events.js';
  * @property {(topicId: string, content: string|Object, type?: string, uuid?: string) => Promise<string>} reply Reply in thread; default type is text.
  * @property {(messageId: string, card: Object) => Promise<unknown>} patch Update cards, titles and retire old cards.
  * @property {(messageId: string) => Promise<Object>} getMessage Fetch root metadata for recovery.
+ * @property {(messageId: string, emojiType: string) => Promise<unknown>} [react] Optional fire-and-forget emoji receipt ack on a user message.
  * @property {string} [botOpenId] Own mention identity, supplied by the host or built-in transport.
  *
  * No resource download, chat-info, delete or separate topic API is used by the core.
@@ -38,6 +39,11 @@ export function bridgeTransport(transport, { isDeleted = () => false, onDrop = (
       () => transport.reply(topicId, markCard(content), type, uuid), dropped()),
     patch: (id, card) => guarded(id, () => transport.patch(id, markCard(card)), undefined),
     getMessage: id => transport.getMessage(id),
+    ...(typeof transport.react === 'function' ? {
+      react: (messageId, emojiType) => (messageId && isDeleted(messageId))
+        ? Promise.resolve(undefined)
+        : transport.react(messageId, emojiType),
+    } : {}),
     ...(typeof transport.streamCreate === 'function' && typeof transport.streamSend === 'function' &&
       typeof transport.streamContent === 'function' && typeof transport.streamOpen === 'function' && typeof transport.streamClose === 'function' ? {
         streamCreate: card => transport.streamCreate(markCard(card)),

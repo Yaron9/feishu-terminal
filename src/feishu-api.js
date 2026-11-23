@@ -11,6 +11,8 @@ export class FeishuAPI {
       patch: input => this.request({ method: 'PATCH', url: path(input), ...input }),
       get: input => this.request({ method: 'GET', url: path(input), ...input }),
       list: input => this.request({ method: 'GET', url: message, ...input }),
+    }, messageReaction: {
+      create: input => this.request({ method: 'POST', url: `${path(input)}/reactions`, ...input }),
     } };
   }
   async json(url, { method = 'POST', data, headers = {} } = {}) {
