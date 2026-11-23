@@ -125,6 +125,22 @@ test('a headless-only engine (agy) topic is created dormant and answered headles
   }
 });
 
+test('an engine-less old topic in a headless-only group starts a fresh session instead of being refused', async t => {
+  const h = await harness(t, { groupCli: 'agy', mirrorMode: true });
+  await h.bridge.handle(message('first', 'm-old-root'));
+  await eventually(() => h.requests.length === 1, 'root answered');
+  const topic = h.store.list().find(b => b.cli === 'agy');
+  // Shape of a legacy shell topic: no engine, no session, not a fresh launch.
+  await h.store.update('oc_test', topic.topicId, { cli: null, sessionId: null, sessionSource: null, freshLaunch: false });
+  await h.bridge.handle(message('old topic again', 'm-old-2', topic.topicId));
+  await eventually(() => h.requests.length === 2, 'the old topic reaches the host runner');
+  assert.equal(h.requests[1].cli, 'agy');
+  assert.equal(h.requests[1].sessionId, null);
+  assert.ok(!h.texts().some(text => text.includes('没有可靠的会话编号')));
+  await eventually(() => h.binding(topic.topicId).sessionId === 'same' && h.binding(topic.topicId).cli === 'agy', 'session and engine remembered');
+  assert.equal(h.runs().length, 0);
+});
+
 test('a dormant topic is answered headless with its own session, cli and cwd; nothing is launched', async t => {
   const { h, topicId, runsBefore } = await dormantTopic(t);
   await h.bridge.handle(message('继续上次的工作', 'm-dormant', topicId));

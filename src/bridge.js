@@ -25,7 +25,7 @@ import { topicTitle, sessionTitle, cleanTitle, listTitle } from './topics.js';
 import { paneLabel } from './panes.js';
 import { PanePicker } from './picker.js';
 import { detectMenu, sameMenu, sameMenuChoices, approvalContext, resumeWarnings, menuControls, menuPageSize } from './menus.js';
-import { lookupCli, CLI_TABLE, shellQuote, topicRow } from './cli-table.js';
+import { lookupCli, CLI_TABLE, HEADLESS_ONLY_CLIS, shellQuote, topicRow } from './cli-table.js';
 import { currentClaudeAccount, inheritedClaudeAccount } from './claude-account.js';
 import { modelKey, cleanModel, sameModel } from './group-model.js';
 import { matchMember } from './members.js';
@@ -114,18 +114,21 @@ export class Bridge {
       try { await this.audit({ ...auditRecord({ openId: event?.openId ?? undefined, topicId, paneId: binding.paneId, action, text: String(text ?? '') }), ...extra }); }
       catch { /* auditing must not break delivery */ }
     };
+    const group = this.registry.get(binding.chatId), member = this.bindingMember(binding);
+    const cli = binding.cli ?? this.store.data.groupEngines?.[modelKey(binding.chatId, binding)] ??
+      (member?.cli ?? null) ?? this.store.data.groupEngines?.[binding.chatId] ?? group?.cli ?? null;
+    // A topic that never had an engine (e.g. an old shell topic) in a headless-only
+    // group has no session to lose and no desktop to open it on: it starts fresh.
+    const freshHeadless = binding.cli == null && !binding.sessionId && HEADLESS_ONLY_CLIS.has(cli);
     if (binding.sessionId) {
       let live = [];
       try { live = await this.sessionFollow.candidates(binding.sessionId); } catch { live = []; }
       if (live.length > 0) {
         await say('该会话正在电脑上的另一个终端运行；请在电脑上继续，或关闭它后再从飞书发送。'); return false;
       }
-    } else if (!binding.freshLaunch) {
+    } else if (!binding.freshLaunch && !freshHeadless) {
       await say('该话题没有可靠的会话编号，无法在后台续写；请在电脑上打开该会话。'); return false;
     }
-    const group = this.registry.get(binding.chatId), member = this.bindingMember(binding);
-    const cli = binding.cli ?? this.store.data.groupEngines?.[modelKey(binding.chatId, binding)] ??
-      (member?.cli ?? null) ?? this.store.data.groupEngines?.[binding.chatId] ?? group?.cli ?? null;
     const req = { chatId: binding.chatId, topicId, cli: cli ?? null,
       cwd: binding.cwd ?? member?.cwd ?? group?.cwd ?? this.config.defaultCwd ?? null,
       sessionId: binding.sessionId ?? null, member: binding.member ?? null,
