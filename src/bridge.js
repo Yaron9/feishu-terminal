@@ -25,7 +25,7 @@ import { topicTitle, sessionTitle, cleanTitle, listTitle } from './topics.js';
 import { paneLabel } from './panes.js';
 import { PanePicker } from './picker.js';
 import { detectMenu, sameMenu, sameMenuChoices, approvalContext, resumeWarnings, menuControls, menuPageSize } from './menus.js';
-import { lookupCli, CLI_TABLE, shellQuote } from './cli-table.js';
+import { lookupCli, CLI_TABLE, shellQuote, topicRow } from './cli-table.js';
 import { currentClaudeAccount, inheritedClaudeAccount } from './claude-account.js';
 import { modelKey, cleanModel, sameModel } from './group-model.js';
 import { matchMember } from './members.js';
@@ -411,7 +411,7 @@ export class Bridge {
       if (!await this.createMemberTopic(event, action, group, { member, prompt: '' }, { queue: false }))
         throw Object.assign(new Error('no_cli'), { code: 'no_cli' });
     } else {
-      const row = CLI_TABLE.find(item => item.cli === (this.store.data.groupEngines?.[chatId] ?? group.cli));
+      const row = topicRow(this.store.data.groupEngines?.[chatId] ?? group.cli);
       if (!row) throw Object.assign(new Error('no_cli'), { code: 'no_cli' });
       await this.createDormantTopic(event, action, row, group, null, { queue: false });
     }
@@ -833,7 +833,7 @@ export class Bridge {
     const call = this.memberCall(event, group, action.text);
     if (call && await this.createMemberTopic(event, action, group, call)) return;
     const defaultCli = this.store.data.groupEngines?.[event.chatId] ?? group?.cli;
-    const defaultRow = defaultCli ? CLI_TABLE.find(row => row.cli === defaultCli) : null;
+    const defaultRow = defaultCli ? topicRow(defaultCli) : null;
     if (defaultRow && !/^\s*(?:codex|claude|pi)(?:\s|$)/i.test(action.text) && !/^\s*\//u.test(action.text)) {
       await this.createDormantTopic(event, action, defaultRow, group); return;
     }
@@ -884,7 +884,7 @@ export class Bridge {
   async createMemberTopic(event, action, group, { member, prompt }, options = {}) {
     const key = modelKey(event.chatId, { member: member.key });
     const cli = this.store.data.groupEngines?.[key] ?? member.cli ?? this.store.data.groupEngines?.[event.chatId] ?? group?.cli;
-    const row = CLI_TABLE.find(item => item.cli === cli);
+    const row = topicRow(cli);
     if (!row) return false;
     // A bare nickname queues nothing; a delivery's 📨 root is the topic root
     // only (`queue: false`), so the CLI starts and waits for the input.
@@ -1315,7 +1315,7 @@ export class Bridge {
     await (method === 'text' ? this.backend.sendText(binding.paneId, params.text) : this.backend.sendKeys(binding.paneId, params.keys));
     if (!wasChecking) await this.store.update(binding.chatId, binding.topicId, { needs_check: false });
   }
-  agentName(agent) { return ({ claude: 'Claude', codex: 'Codex', pi: 'Pi' })[String(agent).toLowerCase()] ?? String(agent); }
+  agentName(agent) { return ({ claude: 'Claude', codex: 'Codex', pi: 'Pi', agy: 'Agy' })[String(agent).toLowerCase()] ?? String(agent); }
   inputHash(text) { return inputHash(text); }
   async rememberInput(binding, text) {
     const id = randomUUID(), now = this.now(), normalized = normalizeInput(text);

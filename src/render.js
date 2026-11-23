@@ -234,7 +234,7 @@ export function pickerCard(card, result) {
 // /engine action card: one switch button per CLI table row, same callback
 // shape as picker cards (topic_id + nonce + key), guarded via actionCards.
 export function engineCard({ topicId, nonce, current, group }) {
-  const label = cli => ({ claude: 'Claude', codex: 'Codex', pi: 'Pi' })[String(cli).toLowerCase()] ?? String(cli ?? '');
+  const label = cli => ({ claude: 'Claude', codex: 'Codex', pi: 'Pi', agy: 'Agy' })[String(cli).toLowerCase()] ?? String(cli ?? '');
   const text = content => ({ tag: 'div', text: { tag: 'plain_text', content } });
   const actions = CLI_TABLE.map(row => ({ tag: 'button',
     text: { tag: 'plain_text', content: label(row.cli) + (row.cli === current ? '（当前）' : row.cli === group ? '（本群默认）' : '') },

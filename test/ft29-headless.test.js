@@ -12,7 +12,7 @@ import { HcBackend } from '../src/backends/hc.js';
 import { createBridge } from '../src/lib.js';
 import { mockFeishu, message, eventually } from './helpers.js';
 
-async function harness(t, { headless, mirrorMode = false } = {}) {
+async function harness(t, { headless, mirrorMode = false, groupCli = 'pi' } = {}) {
   const home = await mkdtemp(new URL('../.test-ft29-', import.meta.url)), cwd = 'C:\\fixture\\project';
   let time = Date.now(), sequence = 0;
   const now = () => time, terminals = new Map(), calls = [], errors = [], audits = [], requests = [];
@@ -50,7 +50,7 @@ async function harness(t, { headless, mirrorMode = false } = {}) {
   const backend = new Backends([new HcBackend(client)]);
   const follow = new SessionFollow({ home, procRoot: join(home, 'absent-proc'), now, sleep: async ms => { time += ms; } });
   const config = { chatIds: ['oc_test'], operatorOpenIds: ['ou_test'], mirrorMode, defaultCwd: cwd,
-    groups: { oc_test: { project: 'ft29', cwd, cli: 'pi', instructionsFile: 'C:\\fixture\\SOUL.md' } } };
+    groups: { oc_test: { project: 'ft29', cwd, cli: groupCli, instructionsFile: 'C:\\fixture\\SOUL.md' } } };
   const runner = headless === undefined ? {
     async run(req) {
       requests.push(structuredClone(req));
@@ -98,6 +98,32 @@ async function dormantTopic(t, options) {
   await h.dormant(topicId);
   return { h, topicId, runsBefore: h.runs().length };
 }
+
+test('a headless-only engine (agy) topic is created dormant and answered headless; nothing is launched', async t => {
+  for (const mirrorMode of [false, true]) {
+    const h = await harness(t, { groupCli: 'agy', mirrorMode });
+    await h.bridge.handle(message('你好 agy', `m-agy-${mirrorMode}`));
+    await eventually(() => h.requests.length === 1, 'the agy turn reaches the host runner');
+    const req = h.requests[0];
+    assert.equal(req.cli, 'agy');
+    assert.equal(req.cwd, h.cwd);
+    assert.equal(req.sessionId, null);
+    assert.equal(req.text, '你好 agy');
+    assert.equal(h.runs().length, 0, 'no terminal is launched for agy');
+    const topic = h.store.list().find(b => b.cli === 'agy');
+    assert.ok(topic && topic.dormant, 'the agy topic stays dormant');
+    await eventually(() => h.binding(topic.topicId).sessionId === 'same', 'the runner session is remembered');
+    // A follow-up resumes that session, still without a terminal.
+    await h.bridge.handle(message('继续', `m-agy-2-${mirrorMode}`, topic.topicId));
+    await eventually(() => h.requests.length === 2, 'the follow-up reaches the host runner');
+    assert.equal(h.requests[1].sessionId, 'same');
+    assert.equal(h.requests[1].cli, 'agy');
+    assert.equal(h.runs().length, 0);
+    // A desktop open is refused instead of starting a terminal.
+    await assert.rejects(h.bridge.wake.ensure(h.binding(topic.topicId), { desktop: true }), { code: 'headless_only' });
+    assert.equal(h.runs().length, 0);
+  }
+});
 
 test('a dormant topic is answered headless with its own session, cli and cwd; nothing is launched', async t => {
   const { h, topicId, runsBefore } = await dormantTopic(t);

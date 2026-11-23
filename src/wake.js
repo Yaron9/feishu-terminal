@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { CLI_TABLE, lookupCli, sameCwd, instructionsArg, modelArgs, shellQuote } from './cli-table.js';
+import { CLI_TABLE, HEADLESS_ONLY_CLIS, lookupCli, sameCwd, instructionsArg, modelArgs, shellQuote } from './cli-table.js';
 import { currentClaudeAccount, inheritedClaudeAccount } from './claude-account.js';
 import { screenCard } from './render.js';
 import { topicTitle } from './topics.js';
@@ -197,6 +197,13 @@ export class Wake {
         binding = b.store.binding(binding.chatId, binding.topicId);
         if (!binding) return;
       }
+    }
+    // A headless-only engine never launches: Feishu turns go to the host runner
+    // and a desktop open is refused instead of starting a terminal.
+    if (HEADLESS_ONLY_CLIS.has(binding.cli)) {
+      if (desktopRun) throw Object.assign(new Error(`${b.agentName(binding.cli)} 只支持后台回复，不能在电脑上打开终端`), { code: 'headless_only' });
+      if (b.headless) await this.headless(binding);
+      return;
     }
     const row = CLI_TABLE.find(row => row.cli === binding.cli);
     const replay = ['codex', 'pi'].includes(binding.cli) && !binding.sessionId && binding.sessionReplay;

@@ -93,6 +93,15 @@ export const CLI_TABLE = Object.freeze([
   { cli: 'codex', launch: 'codex --no-daemon -c check_for_update_on_startup=false', model: ['-m {model}', '-c model_reasoning_effort={effort}'], backgroundScreen: /\b[1-9]\d* background terminals? running\b/i, footerPatterns: [/^\s*\? for shortcuts(?:\s|$)/i, /^\s*[^\n]*\s·\s(?:[A-Za-z]:[\\/]|~[\\/]|\/).*$/], agents: ['codex'], resume: 'codex resume {id} --no-daemon -c check_for_update_on_startup=false', readyStates: ['idle', 'done', 'error'], exit: { keys: ['ctrl+c'], maxAttempts: 3 }, probe: probeCodex },
   { cli: 'pi', launch: 'pi', instructions: '--append-system-prompt {file}', model: ['--provider {provider}', '--model {model}'], footerPatterns: [/^\s*\d+(?:\.\d+)?%\/\S+.*(?:model|•)/i], agents: ['pi'], resume: 'pi --session {id}', readyStates: ['idle', 'done', 'error'], exit: { keys: ['ctrl+d'], maxAttempts: 1 }, probe: probePi },
 ]);
+
+// Engines with no terminal adapter: their topics are answered only by the
+// host's headless runner and never launch, match or resume a terminal.
+export const HEADLESS_ONLY_CLIS = Object.freeze(new Set(['agy']));
+// The row a new topic is created with: a terminal row, or a launch-less stub
+// for a headless-only engine (only cli and launch are read when creating).
+export function topicRow(cli) {
+  return CLI_TABLE.find(row => row.cli === cli) ?? (HEADLESS_ONLY_CLIS.has(cli) ? { cli, launch: null } : null);
+}
 for (const row of CLI_TABLE) row.menuScreen = menuScreen;
 
 // The launch command is a `line` that herdr-core runs via cmd.exe on Windows
