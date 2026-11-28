@@ -88,7 +88,7 @@ test('instant receipt reaction fires before any other Feishu call on new root an
   ]);
 });
 
-test('reaction skips bot/self messages, withdrawn topics, slash commands, unauthorized users, and unbound replies', async t => {
+test('reaction skips bot/self messages, withdrawn topics, slash commands, unauthorized users, and unbound slash commands', async t => {
   const h = await headlessHarness(t);
   // Seed one active topic and one withdrawn topic.
   await h.bridge.handle(message('hello', 'active-root'));
@@ -109,11 +109,13 @@ test('reaction skips bot/self messages, withdrawn topics, slash commands, unauth
   await h.bridge.handle(message('/状态', 'm-status'));
   await h.bridge.handle(message('unauthorized', 'm-unauth', 'm-unauth', { openId: 'ou_stranger' }));
   await h.bridge.handle(message('wrong group', 'm-unmapped', 'm-unmapped', { chatId: 'oc_other' }));
-  await h.bridge.handle(message('stray reply', 'm-unbound-reply', 'missing-root', { isReply: true }));
+  await h.bridge.handle(message('/resume', 'm-unbound-reply', 'missing-root', { isReply: true }));
   // Duplicate redelivery of an already-claimed message must not re-react.
   await h.bridge.handle(message('hello', 'active-root', 'active-root', { eventId: 'e-dup' }));
 
   assert.deepEqual(h.feishu.reactions, []);
+  await h.bridge.handle(message('ordinary reply', 'accepted-reply', 'missing-root'));
+  assert.deepEqual(h.feishu.reactions.map(r => r.messageId), ['accepted-reply']);
 });
 
 test('fire-and-forget reaction never blocks or fails delivery and logs errors only once', async t => {

@@ -638,6 +638,12 @@ export class Bridge {
       if (count) this.pendingInputs.set(id, count); else this.pendingInputs.delete(id);
     };
   }
+  // Only hosted project conversations can adopt an existing Feishu thread.
+  // Commands keep their own routing, and standalone mode never opens a pane here.
+  unboundReplyEngine(event, group) {
+    if (!this.headless || !group || !event.topicId || !event.text?.trim() || event.text.trimStart().startsWith('/')) return null;
+    return topicRow(this.store.data.groupEngines?.[event.chatId] ?? group.cli);
+  }
   shouldAckReceipt(event, group) {
     if (this.stopped || event?.kind !== 'message' || event.senderType !== 'user') return false;
     if (typeof event.messageId !== 'string' || !event.messageId || typeof event.text !== 'string') return false;
@@ -652,7 +658,7 @@ export class Bridge {
       if (binding.closed && !this.headless) return false;
       return true;
     }
-    if (event.isReply) return false;
+    if (event.isReply) return Boolean(this.unboundReplyEngine(event, group));
     return route(event.text, false).type === 'create';
   }
   ackReceipt(event, group = event?.chatId ? this.registry.get(event.chatId) : null) {
@@ -764,7 +770,12 @@ export class Bridge {
       if (action.type === 'open') { await this.open(event, action.paneId); return; }
       if (action.type === 'move') { await this.move(event, action.paneId ?? binding.paneId); return; }
       if (action.type === 'create') {
-        if (event.isReply) { await this.feishu.reply(event.topicId, '这个话题还没有连接终端。请发送 /t ls，点 [打开] 进入终端话题。'); return; }
+        if (event.isReply) {
+          const row = this.unboundReplyEngine(event, group);
+          if (row) await this.createDormantTopic(event, action, row, group);
+          else await this.feishu.reply(event.topicId, '这个话题还没有连接终端。请发送 /t ls，点 [打开] 进入终端话题。');
+          return;
+        }
         await this.createTopic(event, action, group);
         return;
       }
@@ -958,7 +969,7 @@ export class Bridge {
   async createDormantTopic(event, action, row, group, member = null, { queue = Boolean(action.text) } = {}) {
     const cwd = member?.cwd ?? group?.cwd ?? this.config.defaultCwd;
     const root = this.dormantRoot(action.text, row, cwd, member);
-    const topicId = event.messageId;
+    const topicId = event.topicId;
     const name = member ? member.name ?? member.key : null;
     // paneId is a placeholder until wake.rebind binds the launched terminal;
     // it must stay unique and durable so a restart never rejects the state.
@@ -975,8 +986,7 @@ export class Bridge {
     if (this.headless && queue) {
       this.state(created); this.resubscribe();
       await this.log(event, created, 'first_input', action.text);
-      // The user's message is already the topic root, so the headless runner
-      // starts immediately without waiting on the member identity card round trip.
+      // Start the runner on the existing topic without waiting on a member card.
       const memberCard = member ? this.postMemberCard(created, root.card)
         .catch(error => this.reportFailure('member_card_failed', error)) : null;
       await this.wake.ensure(created);

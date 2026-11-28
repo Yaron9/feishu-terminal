@@ -164,6 +164,34 @@ test('a dormant topic is answered headless with its own session, cli and cwd; no
   assert.equal(h.runs().length, runsBefore);
 });
 
+test('ordinary replies adopt an unbound Feishu topic once and resume its session', async t => {
+  const h = await harness(t, { groupCli: 'agy' });
+  const root = 'report-root';
+  const first = message('换一个配图', 'reply-1', root);
+  await Promise.all([
+    h.bridge.handle(first),
+    h.bridge.handle(message('保留标题', 'reply-2', root)),
+  ]);
+  await h.bridge.handle(first);
+  assert.deepEqual(h.requests.map(({ topicId, cli, cwd, text, sessionId }) => [topicId, cli, cwd, text, sessionId]), [
+    [root, 'agy', h.cwd, first.text, null],
+    [root, 'agy', h.cwd, '保留标题', h.result.sessionId],
+  ]);
+  assert.equal(h.binding(root).sessionId, h.result.sessionId);
+  assert.equal(h.store.list().length, 1);
+  assert.equal(h.runs().length, 0);
+});
+
+test('unbound replies keep standalone behavior and never adopt a slash command as input', async t => {
+  for (const [opts, text] of [[{ headless: null }, 'hello'], [{}, '/resume']]) {
+    const h = await harness(t, opts);
+    await h.bridge.handle(message(text, 'reply-1', 'existing-root'));
+    assert.equal(h.store.list().length, 0);
+    assert.equal(h.requests.length, 0);
+    assert.equal(h.runs().length, 0);
+  }
+});
+
 test('a new root message in a default-CLI group runs a fresh headless session and saves its id', async t => {
   const h = await harness(t);
   h.result = { sessionId: 'fresh_42' };

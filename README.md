@@ -136,7 +136,7 @@ hc 编号如 `hc:t1`，远程如 `hc:host/t3`，legacy 编号如 `w1:p2`。一�
 
 Linux 上设置 `FEISHU_VPS_MONITOR=1` 后，飞书终端主进程内启用内存、OOM、磁盘、僵尸进程及 Claude 低额度提醒，并沿用原状态去重；不需要独立内存守护或额度定时器。内存压力以进程内采样检查 10 秒窗口，可能与内核事件边界相差一个采样周期；本月网卡统计依赖原有 vnStat 服务。进程完全停止时不能由自身发出停机提醒；systemd 可负责重启。未提供真实的套餐或订阅到期数据时，不发送虚构的到期提醒。
 
-按键允许：`enter esc tab up down left right ctrl+c ctrl+u y n 1`–`9 shift+tab home end backspace delete pageup pagedown`。未绑定话题里的回复不会自动新建终端。只支持文字消息，图片、文件和富文本不会作为终端输入。
+按键允许：`enter esc tab up down left right ctrl+c ctrl+u y n 1`–`9 shift+tab home end backspace delete pageup pagedown`。MetaMe 项目群已配置默认引擎和后台执行器时，首次在未绑定话题中回复普通文字，会在原话题建立后台会话，后续回复沿用同一会话。独立运行时仍需手动绑定终端。只支持文字消息，图片、文件和富文本不会作为终端输入。
 
 顶层消息创建终端后，机器人发布单独的根卡片，并提示到新话题继续。标题跟随会话名称，缺省采用目录名。找不到原话题时可点「移到新话题」。桌面终端及工作中、等待确认的 agent 在菜单关闭时需要二次确认；显式 `--kill` 直接执行。
 
