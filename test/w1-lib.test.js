@@ -33,7 +33,7 @@ function callbacks(card) {
   };
   visit(card); return values;
 }
-async function fixture(t, oldState, { onTerminal } = {}) {
+async function fixture(t, oldState, { onTerminal, onModelCommand } = {}) {
   const root = await mkdtemp(new URL('../.test-w1-', import.meta.url));
   const fake = await fakeHerdr();
   const transport = new FakeTransport(), logs = [];
@@ -44,12 +44,38 @@ async function fixture(t, oldState, { onTerminal } = {}) {
       oc_test2: { project: 'two', cwd: join(root, 'two'), operatorOpenIds: ['ou_second'] } } };
   const registry = createConfigRegistry(config);
   const backends = new Backends([new HerdrBackend(new HerdrClient({ endpoint: fake.endpoint, timeoutMs: 500 }))], { newTerminalBackend: 'herdr' });
-  const bridge = createBridge({ config, registry, transport, backends, storeFile, auditFile, log: code => logs.push(code), clock: () => 1234, onTerminal });
+  const bridge = createBridge({ config, registry, transport, backends, storeFile, auditFile, log: code => logs.push(code), clock: () => 1234, onTerminal, onModelCommand });
   t.after(async () => { await bridge.stop(); await fake.close(); await rm(root, { recursive: true, force: true }); });
   await bridge.start({ timers: false });
   return { bridge, config, registry, transport, fake, logs, storeFile, auditFile,
     state: () => new Store(storeFile).load() };
 }
+
+test('authorized agy settings commands and owned buttons stay in their original unbound topic', async t => {
+  const calls = [];
+  const h = await fixture(t, { version: 2, bindings: [], seen: [], groupEngines: { oc_test1: 'agy' } }, {
+    onModelCommand: async req => { calls.push(req); return 'om_picker'; },
+  });
+  await h.bridge.handle(message('/model', 'oc_test1', 'ou_test', 'om_query', 'om_root'));
+  assert.equal(calls.length, 1);
+  const click = structuredClone(fixtures.action);
+  click.event.context.open_message_id = 'om_picker';
+  click.event.action.value = { cmd: '/provider google' };
+  click.event.context.open_chat_id = 'oc_test2';
+  assert.equal(await h.bridge.handle(click), false);
+  click.event.context.open_chat_id = 'oc_test1';
+  click.event.operator.open_id = 'ou_denied';
+  await h.bridge.handle(click);
+  assert.equal(calls.length, 1);
+  click.event.operator.open_id = 'ou_test';
+  click.header.event_id = 'ev_allowed';
+  assert.equal(await h.bridge.handle(click), true);
+  await h.bridge.handle(click);
+  assert.deepEqual(calls.map(({ text, topicId, engine }) => [text, topicId, engine]), [
+    ['/model', 'om_root', 'agy'], ['/provider google', 'om_root', 'agy'],
+  ]);
+  assert.equal((await h.state()).list().length, 0);
+});
 
 test('public createBridge passes onTerminal to the bridge with the same title as topics()', async t => {
   const notifications = [];

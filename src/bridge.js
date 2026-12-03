@@ -58,7 +58,7 @@ const selectedMenuSignature = menu => JSON.stringify([menu.kind, menu.title, men
   menu.items.map(item => item.label.replace(/^\d+\s*(?:s|m|h|d|seconds?|minutes?|hours?|days?)\s+ago\b/i, '<age>'))]);
 
 export class Bridge {
-  constructor({ backend, herdr, feishu, store, config, now = Date.now, audit, onError = () => {}, onTerminal, adapters, sessionFollow, registry, wakeOptions, reapOptions, usageReader, statusReader, readUsage, timing, headless }) {
+  constructor({ backend, herdr, feishu, store, config, now = Date.now, audit, onError = () => {}, onTerminal, adapters, sessionFollow, registry, wakeOptions, reapOptions, usageReader, statusReader, readUsage, timing, headless, onModelCommand }) {
     Object.assign(this, { herdr, feishu, store, config, now, onError, onTerminal });
     this.readUsage = usageReader ?? readUsage ?? createUsageReader();
     this.readStatus = statusReader ?? createStatusReader(this.readUsage);
@@ -100,6 +100,7 @@ export class Bridge {
     // Host-provided headless runner: answers a topic that has no live terminal.
     // Absent, every path below behaves exactly as before.
     this.headless = typeof headless?.run === 'function' ? headless : null;
+    this.onModelCommand = onModelCommand;
     this.headlessRuns = new Map(); // topicId -> in-flight run promise
     this.reactErrorLogged = false;
   }
@@ -706,6 +707,24 @@ export class Bridge {
       else await this.feishu.send(event.chatId, '你还没有控制权限，请联系配置此机器人的人。');
     }
   }
+  async handleModelCommand(event, group, binding) {
+    const text = (event.kind === 'button' ? event.settingsCommand : event.text)?.trim();
+    if (!this.onModelCommand || !group || !event.topicId || !/^\/(model|provider)(?:\s|$)/.test(text)) return false;
+    const member = this.bindingMember(binding, group);
+    const engines = this.store.data.groupEngines;
+    const engine = binding?.cli ?? (binding && engines?.[modelKey(event.chatId, binding)]) ??
+      member?.cli ?? engines?.[event.chatId] ?? group.cli;
+    if (engine !== 'agy') {
+      if (event.kind !== 'button') return false;
+      await this.feishu.reply(event.topicId, '话题引擎已更改，请重新发送 /model。');
+      return true;
+    }
+    if (await this.pointToTopic(event)) return true;
+    const { chatId, topicId } = event;
+    const cardId = await this.onModelCommand({ text, chatId, topicId, engine, cwd: binding?.cwd ?? member?.cwd ?? group.cwd });
+    if (cardId) await this.rememberCard(cardId, {}, 'host-model', { chatId, topicId });
+    return true;
+  }
   async receive(event, resolvedGroup = undefined) {
     if (this.stopped) return;
     if (event.kind === 'message' && event.senderType !== 'user') return; // never loop on bot output
@@ -717,6 +736,7 @@ export class Bridge {
     }
     let binding = group ? this.store.binding(event.chatId, event.topicId) : null;
     try {
+      if (!binding?.topicWithdrawn && await this.handleModelCommand(event, group, binding)) return;
       // Mirror contract: a deleted topic gets nothing at all; a closed topic gets
       // one "会话已关闭。" for the user's message and no card pushes.
       if (binding?.topicWithdrawn || binding?.closed) {
