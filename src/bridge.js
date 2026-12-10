@@ -25,7 +25,7 @@ import { topicTitle, sessionTitle, cleanTitle, listTitle } from './topics.js';
 import { paneLabel } from './panes.js';
 import { PanePicker } from './picker.js';
 import { detectMenu, sameMenu, sameMenuChoices, approvalContext, resumeWarnings, menuControls, menuPageSize } from './menus.js';
-import { lookupCli, CLI_TABLE, HEADLESS_ONLY_CLIS, shellQuote, topicRow } from './cli-table.js';
+import { lookupCli, CLI_TABLE, HEADLESS_ONLY_CLIS, shellQuote, topicRow, selectableEngines } from './cli-table.js';
 import { currentClaudeAccount, inheritedClaudeAccount } from './claude-account.js';
 import { modelKey, cleanModel, sameModel } from './group-model.js';
 import { matchMember } from './members.js';
@@ -714,15 +714,25 @@ export class Bridge {
     const engines = this.store.data.groupEngines;
     const engine = binding?.cli ?? (binding && engines?.[modelKey(event.chatId, binding)]) ??
       member?.cli ?? engines?.[event.chatId] ?? group.cli;
-    if (engine !== 'agy') {
-      if (event.kind !== 'button') return false;
-      await this.feishu.reply(event.topicId, '话题引擎已更改，请重新发送 /model。');
-      return true;
+    if (!engine) return false;
+    const hasLiveTerminal = Boolean(binding && !binding.dormant && !binding.frozen && !HEADLESS_ONLY_CLIS.has(engine));
+    if (event.kind === 'button') {
+      const cardOwner = this.store.data.cardSchemas?.[event.messageId];
+      if (cardOwner?.engine && cardOwner.engine !== engine) {
+        await this.feishu.reply(event.topicId, '话题引擎已更改，请重新发送 /model。');
+        return true;
+      }
+      if (!cardOwner?.engine && engine !== 'agy') {
+        await this.feishu.reply(event.topicId, '话题引擎已更改，请重新发送 /model。');
+        return true;
+      }
+    } else if (hasLiveTerminal) {
+      return false;
     }
     if (await this.pointToTopic(event)) return true;
     const { chatId, topicId } = event;
     const cardId = await this.onModelCommand({ text, chatId, topicId, engine, cwd: binding?.cwd ?? member?.cwd ?? group.cwd });
-    if (cardId) await this.rememberCard(cardId, {}, 'host-model', { chatId, topicId });
+    if (cardId) await this.rememberCard(cardId, {}, 'host-model', { chatId, topicId, engine });
     return true;
   }
   async receive(event, resolvedGroup = undefined) {
@@ -1080,29 +1090,38 @@ export class Bridge {
       ((data.groupModels ??= {})[key] ??= {})[cli] = value;
     });
   }
+  availableEngines(extraCli = null) {
+    const rows = selectableEngines(Boolean(this.headless));
+    if (extraCli && !rows.some(r => r.cli === extraCli)) {
+      const extra = topicRow(extraCli);
+      if (extra) rows.push(extra);
+    }
+    return rows;
+  }
   // /engine: without a name, show one action card (current topic CLI, group
-  // default, one button per CLI row). With a name, switch the group default
-  // and the current topic. Unknown names get the valid list as text.
+  // default, one button per selectable engine). With a name, switch the group
+  // default and the current topic. Unknown names get the valid list as text.
   async engine(event, binding, name) {
     const group = this.registry.get(event.chatId), member = this.bindingMember(binding);
     // Inside a member topic the stored default belongs to that member only.
     const groupDefault = this.store.data.groupEngines?.[modelKey(event.chatId, binding)] ?? member?.cli ?? group?.cli ?? null;
+    const engines = this.availableEngines(binding?.cli ?? groupDefault);
     if (!name) {
-      if (!group || !binding) {
-        await this.feishu.reply(event.topicId, groupDefault ? `本群默认 CLI：${this.agentName(groupDefault)}；这个话题还没有绑定终端。` : '该群没有默认 CLI。');
+      if (!group) {
+        await this.feishu.reply(event.topicId, '该群没有默认 CLI。');
         return;
       }
       const card = { kind: 'engine', chatId: event.chatId, topicId: event.topicId, inTopic: true,
         createdAt: this.now(), nonce: randomUUID() };
-      const view = engineCard({ topicId: event.topicId, nonce: card.nonce, current: binding.cli ?? null, group: groupDefault });
+      const view = engineCard({ topicId: event.topicId, nonce: card.nonce, current: binding?.cli ?? null, group: groupDefault, engines });
       card.messageId = await this.feishu.reply(event.topicId, view, 'interactive');
       await this.rememberCard(card.messageId, view, 'engine', card);
       await this.store.saveActionCard(card, this.now());
       return;
     }
-    const row = CLI_TABLE.find(r => r.cli === name);
+    const row = engines.find(r => r.cli === name);
     if (!row) {
-      await this.feishu.reply(event.topicId, `未知引擎：${name}。可选：${CLI_TABLE.map(r => r.cli).join('、')}。也可发送 /engine 后点按钮选择。`);
+      await this.feishu.reply(event.topicId, `未知引擎：${name}。可选：${engines.map(r => r.cli).join('、')}。也可发送 /engine 后点按钮选择。`);
       return;
     }
     await this.switchEngine(event, binding, row);
@@ -1112,13 +1131,16 @@ export class Bridge {
   async engineButton(event) {
     const card = this.store.actionCard(event.messageId);
     const cli = /^engine:([a-z][a-z0-9-]*)$/.exec(event.key ?? '')?.[1];
-    const row = CLI_TABLE.find(r => r.cli === cli);
+    const binding = card ? this.store.binding(card.chatId, card.topicId) : null;
+    const group = card ? this.registry.get(card.chatId) : null;
+    const member = this.bindingMember(binding, group);
+    const groupDefault = card ? (this.store.data.groupEngines?.[modelKey(card.chatId, binding)] ?? member?.cli ?? group?.cli ?? null) : null;
+    const row = this.availableEngines(binding?.cli ?? groupDefault).find(r => r.cli === cli);
     if (!card || card.kind !== 'engine' || card.spent || !row ||
         card.chatId !== event.chatId || card.topicId !== event.topicId || card.nonce !== event.nonce ||
         !await this.store.consumeActionCard(card)) {
       await this.feishu.reply(event.topicId || event.messageId, '这张卡片已失效，请重新发送 /engine。'); return;
     }
-    const binding = this.store.binding(card.chatId, card.topicId);
     await this.log(event, binding, 'engine_button', cli);
     await this.switchEngine(event, binding, row, card);
   }

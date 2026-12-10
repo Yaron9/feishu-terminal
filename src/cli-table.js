@@ -102,6 +102,11 @@ export const HEADLESS_ONLY_CLIS = Object.freeze(new Set(['agy']));
 export function topicRow(cli) {
   return CLI_TABLE.find(row => row.cli === cli) ?? (HEADLESS_ONLY_CLIS.has(cli) ? { cli, launch: null } : null);
 }
+export function selectableEngines(includeHeadless = false) {
+  return includeHeadless
+    ? [...CLI_TABLE, ...[...HEADLESS_ONLY_CLIS].map(cli => topicRow(cli)).filter(Boolean)]
+    : [...CLI_TABLE];
+}
 for (const row of CLI_TABLE) row.menuScreen = menuScreen;
 
 // The launch command is a `line` that herdr-core runs via cmd.exe on Windows

@@ -385,3 +385,57 @@ test('createBridge accepts the headless option', () => {
     assert.equal(typeof bridge.open, 'function');
   }
 });
+
+test('/engine includes agy when headless is enabled, works in unbound topics, and /model follows the selected engine', async t => {
+  const modelCalls = [];
+  const h = await harness(t, { groupCli: 'codex' });
+  h.bridge.onModelCommand = async req => {
+    modelCalls.push(req);
+    return `card-${modelCalls.length}`;
+  };
+  // 1. /engine in an unbound topic still renders an interactive card with agy included.
+  await h.bridge.handle(message('/engine', 'm-eng-unbound', 'unbound-root'));
+  const card = h.store.data.actionCards.find(c => c.kind === 'engine');
+  assert.ok(card, 'engine action card created for unbound topic');
+  const sentCard = h.feishu.calls.find(c => c.type === 'reply' && c.id === card.messageId);
+  const cardJson = JSON.stringify(sentCard.content);
+  for (const cli of ['claude', 'codex', 'pi', 'agy']) {
+    assert.ok(cardJson.includes(`"key":"engine:${cli}"`), `expected button engine:${cli}`);
+  }
+  // 2. Clicking engine:agy switches the group default to agy without launching a terminal.
+  await h.bridge.handle({
+    kind: 'button', eventId: 'ev-btn-agy', chatId: 'oc_test', openId: 'ou_test',
+    topicId: card.topicId, messageId: card.messageId, nonce: card.nonce, key: 'engine:agy',
+  });
+  assert.equal(h.store.data.groupEngines.oc_test, 'agy');
+  assert.equal(h.runs().length, 0);
+  // 3. /model follows the active engine (agy).
+  await h.bridge.handle(message('/model', 'm-model-agy', 'unbound-root'));
+  assert.equal(modelCalls.at(-1).engine, 'agy');
+  const agyModelCardId = 'card-1';
+  // 4. Switching engine to codex updates groupEngines, invalidates old agy model card, and /model now follows codex.
+  await h.bridge.handle(message('/engine codex', 'm-eng-codex', 'unbound-root'));
+  assert.equal(h.store.data.groupEngines.oc_test, 'codex');
+  await h.bridge.handle({
+    kind: 'button', eventId: 'ev-stale-model', chatId: 'oc_test', openId: 'ou_test',
+    topicId: 'unbound-root', messageId: agyModelCardId, settingsCommand: '/provider native',
+  });
+  assert.ok(h.texts().some(txt => txt.includes('话题引擎已更改')));
+  await h.bridge.handle(message('/model', 'm-model-codex', 'unbound-root'));
+  assert.equal(modelCalls.at(-1).engine, 'codex');
+  assert.equal(h.runs().length, 0);
+});
+
+test('/engine agy on a dormant topic switches to agy headless without launching a terminal', async t => {
+  const { h, topicId, runsBefore } = await dormantTopic(t);
+  await h.bridge.handle(message('/engine agy', 'm-eng-agy-dormant', topicId));
+  assert.equal(h.binding(topicId).cli, 'agy');
+  assert.equal(h.store.data.groupEngines.oc_test, 'agy');
+  assert.equal(h.runs().length, runsBefore);
+  h.result = { sessionId: 'agy_1' };
+  await h.bridge.handle(message('hi agy', 'm-agy-turn', topicId));
+  assert.equal(h.requests.at(-1).cli, 'agy');
+  assert.equal(h.requests.at(-1).sessionId, null);
+  assert.equal(h.binding(topicId).sessionId, 'agy_1');
+  assert.equal(h.runs().length, runsBefore);
+});

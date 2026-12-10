@@ -231,14 +231,15 @@ export function pickerCard(card, result) {
     header: { template: result ? 'grey' : card.kind === 'confirm' ? 'red' : card.kind === 'close' ? 'orange' : 'blue', title: { tag: 'plain_text', content: ['list', 'recovered'].includes(card.kind) ? `终端列表（共 ${card.entries.length} 个）` : '关闭终端' } }, elements };
 }
 
-// /engine action card: one switch button per CLI table row, same callback
+// /engine action card: one switch button per selectable engine row, same callback
 // shape as picker cards (topic_id + nonce + key), guarded via actionCards.
-export function engineCard({ topicId, nonce, current, group }) {
+export function engineCard({ topicId, nonce, current, group, engines = CLI_TABLE }) {
   const label = cli => ({ claude: 'Claude', codex: 'Codex', pi: 'Pi', agy: 'Agy' })[String(cli).toLowerCase()] ?? String(cli ?? '');
   const text = content => ({ tag: 'div', text: { tag: 'plain_text', content } });
-  const actions = CLI_TABLE.map(row => ({ tag: 'button',
+  const rows = Array.isArray(engines) && engines.length ? engines : CLI_TABLE;
+  const actions = rows.map(row => ({ tag: 'button',
     text: { tag: 'plain_text', content: label(row.cli) + (row.cli === current ? '（当前）' : row.cli === group ? '（本群默认）' : '') },
-    type: row.cli === current ? 'primary' : 'default',
+    type: row.cli === (current || group) ? 'primary' : 'default',
     value: { topic_id: topicId, nonce, key: `engine:${row.cli}` } }));
   return { config: { wide_screen_mode: true, update_multi: true },
     header: { template: 'blue', title: { tag: 'plain_text', content: '话题引擎' } },
