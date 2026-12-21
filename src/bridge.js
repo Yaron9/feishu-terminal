@@ -58,7 +58,7 @@ const selectedMenuSignature = menu => JSON.stringify([menu.kind, menu.title, men
   menu.items.map(item => item.label.replace(/^\d+\s*(?:s|m|h|d|seconds?|minutes?|hours?|days?)\s+ago\b/i, '<age>'))]);
 
 export class Bridge {
-  constructor({ backend, herdr, feishu, store, config, now = Date.now, audit, onError = () => {}, onTerminal, adapters, sessionFollow, registry, wakeOptions, reapOptions, usageReader, statusReader, readUsage, timing, headless, onModelCommand }) {
+  constructor({ backend, herdr, feishu, store, config, now = Date.now, audit, onError = () => {}, onTerminal, adapters, sessionFollow, registry, wakeOptions, reapOptions, usageReader, statusReader, readUsage, timing, headless, onModelCommand, onEngineChange }) {
     Object.assign(this, { herdr, feishu, store, config, now, onError, onTerminal });
     this.readUsage = usageReader ?? readUsage ?? createUsageReader();
     this.readStatus = statusReader ?? createStatusReader(this.readUsage);
@@ -101,6 +101,7 @@ export class Bridge {
     // Absent, every path below behaves exactly as before.
     this.headless = typeof headless?.run === 'function' ? headless : null;
     this.onModelCommand = onModelCommand;
+    this.onEngineChange = typeof onEngineChange === 'function' ? onEngineChange : null;
     this.headlessRuns = new Map(); // topicId -> in-flight run promise
     this.reactErrorLogged = false;
   }
@@ -613,7 +614,7 @@ export class Bridge {
     return this.store.transaction(data => {
       if (data.cardSchemas) delete data.cardSchemas[id];
       (data.cardSchemas ??= {})[id] = { schemaVersion: cardVersion(card), kind, updatedAt: this.store.now(),
-        ...(owner ? { chatId: owner.chatId, topicId: owner.topicId } : {}) };
+        ...(owner ? { chatId: owner.chatId, topicId: owner.topicId, ...(owner.engine ? { engine: owner.engine } : {}) } : {}) };
     });
   }
   patchCard(id, card, kind) { return patchStoredCard(this, id, card, kind); }
@@ -709,7 +710,13 @@ export class Bridge {
   }
   async handleModelCommand(event, group, binding) {
     const text = (event.kind === 'button' ? event.settingsCommand : event.text)?.trim();
-    if (!this.onModelCommand || !group || !event.topicId || !/^\/(model|provider)(?:\s|$)/.test(text)) return false;
+    if (!group || !event.topicId || !text) return false;
+    if (event.kind === 'button' && /^\/engine(?:\s|$)/i.test(text)) {
+      const args = text.split(/\s+/u).slice(1);
+      await this.engine(event, binding, args.length ? args.join(' ').toLowerCase() : null);
+      return true;
+    }
+    if (!this.onModelCommand || !/^\/(model|provider)(?:\s|$)/.test(text)) return false;
     const member = this.bindingMember(binding, group);
     const engines = this.store.data.groupEngines;
     const engine = binding?.cli ?? (binding && engines?.[modelKey(event.chatId, binding)]) ??
@@ -1155,21 +1162,49 @@ export class Bridge {
     const key = modelKey(chatId, { member });
     const previous = binding?.cli ?? this.store.data.groupEngines?.[key] ?? this.memberOf(chatId, member)?.cli ?? this.registry.get(chatId)?.cli ?? null;
     const done = async (text, ok = true, title) => {
-      const view = engineResultCard(text, ok, title);
-      if (card) await this.patchCard(card.messageId, view, 'engine');
-      else await this.feishu.reply(event.topicId, view, 'interactive');
+      const modelButton = ok && this.onModelCommand && event.topicId
+        ? { topicId: event.topicId, label: `🤖 选择 ${this.agentName(row.cli)} 模型 (/model)` }
+        : null;
+      const view = engineResultCard(text, ok, title, { modelButton });
+      let cardId = null;
+      if (card) {
+        await this.patchCard(card.messageId, view, 'engine');
+        cardId = card.messageId;
+      } else {
+        cardId = await this.feishu.reply(event.topicId, view, 'interactive');
+      }
+      if (modelButton && cardId) {
+        await this.rememberCard(cardId, view, 'host-model', { chatId, topicId: event.topicId, engine: row.cli });
+      }
+    };
+    const syncHostEngine = async () => {
+      if (!this.onEngineChange) return;
+      try {
+        await this.onEngineChange({ chatId, topicId: event.topicId, member, engine: row.cli, previousEngine: previous });
+      } catch (error) {
+        this.reportFailure('engine_persist_failed', error);
+      }
     };
     if (binding && binding.cli === row.cli) {
       await this.setGroupEngine(chatId, row.cli, member);
+      await syncHostEngine();
       await done(`已经是 ${this.agentName(row.cli)}。`, true, '话题引擎');
       return;
     }
     if (binding?.frozen) {
       await this.setGroupEngine(chatId, row.cli, member);
+      await syncHostEngine();
       await done(`已把${where}默认引擎设为 ${this.agentName(row.cli)}；这个话题已暂停同步，未做改动。`);
       return;
     }
-    if (binding && !binding.dormant && !binding.wakePending) {
+    const isLiveTerminalBinding = Boolean(
+      binding
+      && !binding.dormant
+      && !binding.wakePending
+      && !HEADLESS_ONLY_CLIS.has(binding.cli)
+      && !String(binding.paneId ?? '').startsWith('pending:')
+    );
+    if (isLiveTerminalBinding) {
       const hc = this.backend.backends.get('hc');
       if (!hc || !/^hc:/u.test(binding.paneId ?? '')) { await done('当前终端不在 hc 后端，暂不支持切换引擎。', false); return; }
       if (!await this.exitEngineCli(binding, hc)) {
@@ -1179,6 +1214,7 @@ export class Bridge {
       }
     }
     await this.setGroupEngine(chatId, row.cli, member);
+    await syncHostEngine();
     if (!binding) {
       await done(`✅ ${where}默认引擎已设为 ${this.agentName(row.cli)}；这个话题还没有绑定终端，新话题会直接使用。`);
       return;

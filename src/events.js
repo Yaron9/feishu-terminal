@@ -35,7 +35,7 @@ export function actionEvent(raw) {
   return { kind: 'button', eventId: raw.header?.event_id ?? raw.event_id,
     // A callback token identifies a delivery if a platform event_id is absent.
     callbackToken: event.token,
-    ...(typeof cmd === 'string' && /^\/(model|provider)(?:\s|$)/.test(cmd) ? { settingsCommand: cmd } : {}),
+    ...(typeof cmd === 'string' && /^\/(model|provider|engine)(?:\s|$)/.test(cmd) ? { settingsCommand: cmd } : {}),
     openId: event.operator?.open_id, chatId: event.context?.open_chat_id ?? event.open_chat_id,
     messageId: event.context?.open_message_id ?? event.open_message_id,
     topicId: event.action?.value?.topic_id, nonce: event.action?.value?.nonce, key: event.action?.value?.key };

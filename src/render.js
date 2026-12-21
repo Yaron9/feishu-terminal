@@ -248,10 +248,22 @@ export function engineCard({ topicId, nonce, current, group, engines = CLI_TABLE
       text('点按钮切换：本话题立即改用新引擎，本群新话题也沿用新引擎。')] };
 }
 // Terminal result of one /engine switch. Exactly one card per prompt, never two.
-export function engineResultCard(text, ok = true, title = ok ? '引擎已切换' : '引擎切换未完成') {
+export function engineResultCard(text, ok = true, title = ok ? '引擎已切换' : '引擎切换未完成', { modelButton = null } = {}) {
+  const elements = [{ tag: 'div', text: { tag: 'plain_text', content: text } }];
+  if (ok && modelButton?.topicId) {
+    elements.push({
+      tag: 'action',
+      actions: [{
+        tag: 'button',
+        text: { tag: 'plain_text', content: modelButton.label || '🤖 选择模型 (/model)' },
+        type: 'default',
+        value: { topic_id: modelButton.topicId, cmd: '/model' },
+      }],
+    });
+  }
   return { config: { wide_screen_mode: true, update_multi: true },
     header: { template: ok ? 'green' : 'red', title: { tag: 'plain_text', content: title } },
-    elements: [{ tag: 'div', text: { tag: 'plain_text', content: text } }] };
+    elements };
 }
 
 export function screenCard({ paneId, label = '终端', agent, topicId, nonce, status = 'unknown', text, output, note, menuUI, suppressMenu = false }) {

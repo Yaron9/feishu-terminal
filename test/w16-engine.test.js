@@ -245,3 +245,41 @@ test('a stale engine button nonce is rejected and changes nothing', async t => {
   assert.ok(!h.store.data.groupEngines?.oc_test);
   assert.equal(h.feishu.calls.filter(c => String(c.content).includes('这张卡片已失效')).length, 1);
 });
+
+test('headless agy topic switches to codex via /engine, notifies onEngineChange, and links /model on result card', async t => {
+  const h = await harness(t, { groupCli: 'agy' });
+  const persisted = [];
+  const modelCalls = [];
+  h.bridge.headless = { run: async () => ({ sessionId: 'agy-1' }) };
+  h.bridge.onEngineChange = async payload => { persisted.push(payload); };
+  h.bridge.onModelCommand = async payload => { modelCalls.push(payload); return 'model-card-1'; };
+  await h.store.bind({
+    chatId: 'oc_test', topicId: 'topic-agy', paneId: 'pending:topic-agy',
+    cli: 'agy', cwd: h.cwd, dormant: false, freshLaunch: true,
+  });
+  await h.bridge.handle(message('/engine codex', 'cmd-agy-switch', 'topic-agy'));
+  assert.equal(h.binding().cli, 'codex');
+  assert.equal(h.store.data.groupEngines.oc_test, 'codex');
+  assert.equal(persisted.length, 1);
+  assert.deepEqual(persisted[0], {
+    chatId: 'oc_test', topicId: 'topic-agy', member: null, engine: 'codex', previousEngine: 'agy',
+  });
+  const resultCard = h.cards().at(-1);
+  assert.match(JSON.stringify(resultCard.content), /选择 Codex 模型/);
+  // Clicking the /model button on the engine result card opens model selection for the new engine.
+  await h.bridge.handle({
+    kind: 'button', eventId: 'b-model-after-engine', chatId: 'oc_test', openId: 'ou_test',
+    topicId: 'topic-agy', messageId: resultCard.id, settingsCommand: '/model',
+  });
+  assert.equal(modelCalls.length, 1);
+  assert.equal(modelCalls[0].engine, 'codex');
+  assert.equal(modelCalls[0].text, '/model');
+  // Clicking the /engine button on a /model card opens the /engine picker.
+  const cardsBeforeEngineBtn = h.cards().length;
+  await h.bridge.handle({
+    kind: 'button', eventId: 'b-engine-from-model', chatId: 'oc_test', openId: 'ou_test',
+    topicId: 'topic-agy', messageId: 'model-card-1', settingsCommand: '/engine',
+  });
+  assert.equal(h.cards().length, cardsBeforeEngineBtn + 1);
+  assert.match(JSON.stringify(h.cards().at(-1).content), /话题引擎/);
+});

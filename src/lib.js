@@ -22,7 +22,7 @@ export { createBackends } from './backends/index.js';
  * @returns {{start: Function, handle: (rawEvent: Object) => Promise<boolean>, stop: Function, accept: Function,
  * topics: () => Promise<Object[]>, open: (topicId: string) => Promise<{paneId: string}>}}
  */
-export function createBridge({ config, transport, registry, backends, storeFile, auditFile, log = () => {}, clock = Date.now, usageReader, statusReader, onTerminal, timing, headless, onModelCommand }) {
+export function createBridge({ config, transport, registry, backends, storeFile, auditFile, log = () => {}, clock = Date.now, usageReader, statusReader, onTerminal, timing, headless, onModelCommand, onEngineChange }) {
   if (!storeFile || !auditFile || !backends || !registry) throw new TypeError('storeFile, auditFile, backends and registry are required');
   // The guard is the last line before Feishu: a deleted topic is never written
   // to again, and the evidence of a deletion also closes the binding.
@@ -61,7 +61,7 @@ export function createBridge({ config, transport, registry, backends, storeFile,
       return starting ??= (async () => {
         const store = await new Store(storeFile, { now: clock }).load();
         core = new Bridge({ config: { ...config, auditFile }, registry, backend: backends,
-          feishu: edge, store, now: clock, onError: log, usageReader, statusReader, onTerminal, timing, headless, onModelCommand });
+          feishu: edge, store, now: clock, onError: log, usageReader, statusReader, onTerminal, timing, headless, onModelCommand, onEngineChange });
         await core.start(options);
       })();
     },
