@@ -149,7 +149,7 @@ export class SessionFollow {
   }
   async candidates(sessionId, { cli = null } = {}) {
     const result = [], seenPids = new Set();
-    const shouldScanClaudeProc = (!cli || cli === 'claude') && (process.platform !== 'win32' || this.procRoot !== '/proc');
+    const shouldScanClaudeProc = (!cli || cli === 'claude') && (process.platform === 'linux' || this.procRoot !== '/proc');
     if (shouldScanClaudeProc) {
       for (const root of await claudeConfigRoots({ home: this.home, files: this.files })) {
         let entries;
