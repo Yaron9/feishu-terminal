@@ -738,7 +738,8 @@ export class Bridge {
     }
     if (await this.pointToTopic(event)) return true;
     const { chatId, topicId } = event;
-    const cardId = await this.onModelCommand({ text, chatId, topicId, engine, cwd: binding?.cwd ?? member?.cwd ?? group.cwd });
+    const sourceCardId = event.kind === 'button' ? (event.messageId ?? null) : null;
+    const cardId = await this.onModelCommand({ text, chatId, topicId, engine, cwd: binding?.cwd ?? member?.cwd ?? group.cwd, sourceCardId });
     if (cardId) await this.rememberCard(cardId, {}, 'host-model', { chatId, topicId, engine });
     return true;
   }

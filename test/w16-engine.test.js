@@ -274,6 +274,7 @@ test('headless agy topic switches to codex via /engine, notifies onEngineChange,
   assert.equal(modelCalls.length, 1);
   assert.equal(modelCalls[0].engine, 'codex');
   assert.equal(modelCalls[0].text, '/model');
+  assert.equal(modelCalls[0].sourceCardId, resultCard.id);
   // Clicking the /engine button on a /model card opens the /engine picker.
   const cardsBeforeEngineBtn = h.cards().length;
   await h.bridge.handle({
