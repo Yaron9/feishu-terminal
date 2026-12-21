@@ -92,9 +92,20 @@ export class Reap {
     return current && this.eligible(current) && this.fingerprint(current) === this.fingerprint(terminal) &&
       signature(before) === signature(after) && after.every(child => this.settled(child));
   }
-  async tick() {
+  async tick({ throttleMs = 0 } = {}) {
     const b = this.bridge, hc = b.backend.backends?.get('hc');
     if (b.stopped || !hc?.inspect || !hc.remove) return;
+    if (this.inFlight) return;
+    if (throttleMs > 0 && b.now() - (this.lastTickAt ?? -Infinity) < throttleMs) return;
+    this.lastTickAt = b.now();
+    this.inFlight = true;
+    try {
+      await this.tickOnce(b, hc);
+    } finally {
+      this.inFlight = false;
+    }
+  }
+  async tickOnce(b, hc) {
     let terminals;
     try { terminals = await hc.list(); }
     catch (error) { this.ready.clear(); b.backend.reportError(hc, error); return; }

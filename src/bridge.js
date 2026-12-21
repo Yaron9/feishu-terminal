@@ -137,13 +137,13 @@ export class Bridge {
     // A topic that never had an engine (e.g. an old shell topic) in a headless-only
     // group has no session to lose and no desktop to open it on: it starts fresh.
     const freshHeadless = binding.cli == null && !binding.sessionId && HEADLESS_ONLY_CLIS.has(cli);
-    if (binding.sessionId) {
+    if (binding.sessionId && !HEADLESS_ONLY_CLIS.has(cli)) {
       let live = [];
-      try { live = await this.sessionFollow.candidates(binding.sessionId); } catch { live = []; }
+      try { live = await this.sessionFollow.candidates(binding.sessionId, { cli }); } catch { live = []; }
       if (live.length > 0) {
         await say('该会话正在电脑上的另一个终端运行；请在电脑上继续，或关闭它后再从飞书发送。'); return false;
       }
-    } else if (!binding.freshLaunch && !freshHeadless) {
+    } else if (!binding.sessionId && !binding.freshLaunch && !freshHeadless) {
       await say('该话题没有可靠的会话编号，无法在后台续写；请在电脑上打开该会话。'); return false;
     }
     const req = { chatId: binding.chatId, topicId, cli: cli ?? null,
@@ -2161,7 +2161,7 @@ export class Bridge {
           try { await this.refreshCard(binding); } catch (error) { this.reportFailure('card_refresh_failed', error); }
         }, `output:${binding.topicId}`)
       ));
-    }).then(() => this.reap.tick()).finally(() => { this.tickPending = false; });
+    }).then(() => this.reap.tick({ throttleMs: waitForScan ? 0 : 2000 })).finally(() => { this.tickPending = false; });
   }
   async recordCswapSessions(sessions = null) {
     if (!sessions && typeof this.sessionFollow.liveCswapSessions !== 'function') return;
@@ -2193,9 +2193,26 @@ export class Bridge {
         .catch(() => this.onError('binding_recovery_failed'));
     }
     for (const snapshot of bindings.filter(b => groupOf(b.chatId))) {
-      // Mirror mode never wakes a session.
-      if (!this.mirror || this.headless) await this.enqueue(() => this.wake.tick(this.store.binding(snapshot.chatId, snapshot.topicId)), snapshot.topicId)
-        .catch(() => this.onError('wake_retry_failed'));
+      // Only enqueue wake.tick when the topic actually has pending wake/queue work;
+      // idle dormant/headless topics must not contend for topic locks every second.
+      const needsWake = Boolean(
+        snapshot.queuedClaim
+        || snapshot.wakePending
+        || snapshot.queuedInputs?.length
+      );
+      if (needsWake && (!this.mirror || this.headless)) {
+        await this.enqueue(() => this.wake.tick(this.store.binding(snapshot.chatId, snapshot.topicId)), snapshot.topicId)
+          .catch(() => this.onError('wake_retry_failed'));
+      }
+      // Fast-path skip: idle dormant/headless topics in mirror mode need no session follow lock.
+      const needsSessionFollow = Boolean(
+        !this.mirror
+        || (snapshot.sessionHandoff && !snapshot.sessionHandoff.done)
+        || (!snapshot.claudeSessionId && snapshot.transcript?.adapter === 'claude')
+        || (snapshot.claudeSessionId && !snapshot.frozen && !snapshot.dormant && this.state(snapshot).verified)
+        || (['codex', 'pi'].includes(snapshot.cli) && snapshot.sessionSource !== 'verified' && !snapshot.dormant && !snapshot.frozen)
+      );
+      if (!needsSessionFollow) continue;
       // Input, output and card work all drain before the atomic retarget.
       await this.enqueue(() => this.enqueue(() => this.enqueue(async () => {
         let binding = this.store.binding(snapshot.chatId, snapshot.topicId);

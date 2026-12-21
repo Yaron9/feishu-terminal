@@ -25,7 +25,7 @@ export class SessionFollow {
     Object.assign(this, { home, procRoot, read, kill, sleep, now, waitMs });
     this.textMatches = new Map();
   }
-  async describe(terminal) {
+  async describe(terminal, { skipProbe = false } = {}) {
     const row = lookupCli(terminal), cwd = terminal.foreground?.cwd ?? terminal.foreground_cwd ?? terminal.cwd;
     if (!row || !cwd || /^hc:[^/]+\//.test(terminal.pane_id)) return { cli: row?.cli ?? null, cwd: cwd ?? null, sessionId: null, sessionVerified: false, probeCandidates: [] };
     const valid = id => typeof id === 'string' && /^[a-zA-Z0-9_-]+$/.test(id) ? id : null;
@@ -39,7 +39,7 @@ export class SessionFollow {
     // A launch label alone does not prove which session a live account owns.
     const claudeAccount = row.cli === 'claude' && processSession && processSession === sessionId
       ? (await claudeProcessConfig(pid, this)).account : null;
-    const probe = sessionId ? null : await row.probe({ home: this.home, cwd, startedAfterMs: terminal.created_ms ?? 0 });
+    const probe = (sessionId || skipProbe) ? null : await row.probe({ home: this.home, cwd, startedAfterMs: terminal.created_ms ?? 0 });
     return { cli: row.cli, cwd, sessionId: sessionId ?? probe?.sessionId ?? null, sessionVerified, claudeAccount, sessionStartedAt: probe?.startedAt ?? null, probeCandidates: probe ? (probe.candidates ?? [probe]) : [] };
   }
 // Text ft typed into its own pane appears verbatim in the CLI session file.
@@ -67,18 +67,33 @@ export class SessionFollow {
       } finally { await file.close(); }
     } catch { return false; }
   }
-  async hcCandidates(sessionId) {
+  async hcCandidates(sessionId, { cli = null } = {}) {
     if (!this.backend?.backends?.has('hc')) return [];
     // Use the owning backend directly: an outage is not an empty process list.
-    const terminals = await this.backend.backends.get('hc').list(), result = [];
-    for (const terminal of terminals) {
-      if (!terminalInScope(terminal.pane_id, this.terminalScope) || /^hc:[^/]+\//.test(terminal.pane_id)) continue;
-      const facts = await this.describe(terminal);
-      if ((!facts.sessionVerified || facts.sessionId !== sessionId) && terminal.labels?.session !== sessionId) continue;
-      result.push({ pid: this.backend.processOf(terminal), start: terminal.created_ms,
-        terminalId: terminal.pane_id, sessionId, cli: facts.cli, ...(facts.claudeAccount ? { claudeAccount: facts.claudeAccount } : {}), hcIdentity: this.backend.identity(terminal) });
-    }
-    return result;
+    const terminals = await this.backend.backends.get('hc').list();
+    const scoped = terminals.filter(terminal =>
+      terminalInScope(terminal.pane_id, this.terminalScope) && !/^hc:[^/]+\//.test(terminal.pane_id)
+    );
+    // hcCandidates only accepts verified session identities or explicit session labels.
+    // Skipping disk-wide session probes avoids scanning thousands of JSONL files per turn.
+    const inspected = await Promise.all(scoped.map(async terminal => {
+      if (cli && terminal.labels?.session !== sessionId) {
+        const row = lookupCli(terminal);
+        if (row && row.cli !== cli) return null;
+      }
+      const facts = await this.describe(terminal, { skipProbe: true });
+      if ((!facts.sessionVerified || facts.sessionId !== sessionId) && terminal.labels?.session !== sessionId) return null;
+      return {
+        pid: this.backend.processOf(terminal),
+        start: terminal.created_ms,
+        terminalId: terminal.pane_id,
+        sessionId,
+        cli: facts.cli,
+        ...(facts.claudeAccount ? { claudeAccount: facts.claudeAccount } : {}),
+        hcIdentity: this.backend.identity(terminal),
+      };
+    }));
+    return inspected.filter(Boolean);
   }
   // Only per-process cswap profiles count. Session PID records are transient;
   // callers persist the verified session/account association for later resume.
@@ -132,19 +147,22 @@ export class SessionFollow {
       return portable ? (await this.hcCandidates(sessionId)).find(p => p.pid === pid) ?? null : null;
     }
   }
-  async candidates(sessionId) {
+  async candidates(sessionId, { cli = null } = {}) {
     const result = [], seenPids = new Set();
-    for (const root of await claudeConfigRoots({ home: this.home, files: this.files })) {
-      let entries;
-      try { entries = await this.files.list(join(root, 'sessions')); } catch { entries = []; }
-      for (const entry of entries.filter(e => /^\d+\.json$/.test(e.name))) {
-        const pid = Number(entry.name.slice(0, -5));
-        if (seenPids.has(pid)) continue;
-        const candidate = await this.process(pid, sessionId, false);
-        if (candidate && terminalInScope(candidate.terminalId, this.terminalScope)) { result.push(candidate); seenPids.add(pid); }
+    const shouldScanClaudeProc = (!cli || cli === 'claude') && (process.platform !== 'win32' || this.procRoot !== '/proc');
+    if (shouldScanClaudeProc) {
+      for (const root of await claudeConfigRoots({ home: this.home, files: this.files })) {
+        let entries;
+        try { entries = await this.files.list(join(root, 'sessions')); } catch { entries = []; }
+        for (const entry of entries.filter(e => /^\d+\.json$/.test(e.name))) {
+          const pid = Number(entry.name.slice(0, -5));
+          if (seenPids.has(pid)) continue;
+          const candidate = await this.process(pid, sessionId, false);
+          if (candidate && terminalInScope(candidate.terminalId, this.terminalScope)) { result.push(candidate); seenPids.add(pid); }
+        }
       }
     }
-    for (const candidate of await this.hcCandidates(sessionId)) {
+    for (const candidate of await this.hcCandidates(sessionId, { cli })) {
       if (!result.some(p => p.terminalId === candidate.terminalId || p.pid === candidate.pid)) result.push(candidate);
     }
     const ordered = result.sort((a, b) => b.start - a.start || b.pid - a.pid);
